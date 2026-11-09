@@ -1,9 +1,17 @@
 """PostToolUse hook: validate edited pyRevit files.
 
+Shared by both harnesses (wired up in customtools-kit/hooks/hooks.json and
+customtools-kit/hooks.json):
+- Claude Code  : stdin {"tool_input": {"file_path": ...}};
+                 feedback = exit code 2 + stderr.
+- Antigravity  : stdin {"toolCall": {"args": {"TargetFile": ...}},
+                 "workspacePaths": [...]}; feedback = stdout JSON
+                 {"decision": "deny", "reason": ...}.
+
+Checks:
 - *.py   : must compile, and (except under tools/) must stay IronPython 2.7
            compatible: no f-strings, walrus, type hints on defs, nonlocal.
 - bundle.yaml : must have a title, no tabs.
-Exit code 2 + stderr = feedback Claude must act on.
 """
 import io
 import json
@@ -13,7 +21,14 @@ import sys
 import tokenize
 
 data = json.load(sys.stdin)
-path = (data.get("tool_input") or {}).get("file_path") or ""
+is_antigravity = "toolCall" in data
+if is_antigravity:
+    path = ((data.get("toolCall") or {}).get("args") or {}).get("TargetFile") or ""
+    roots = data.get("workspacePaths") or []
+    if path and not os.path.isabs(path) and roots:
+        path = os.path.join(roots[0], path)
+else:
+    path = (data.get("tool_input") or {}).get("file_path") or ""
 if not path or not os.path.isfile(path):
     sys.exit(0)
 
@@ -59,5 +74,9 @@ elif os.path.basename(norm) == "bundle.yaml":
         problems.append("bundle.yaml has no 'title:' key")
 
 if problems:
-    print(f"{os.path.basename(path)} check failed:\n- " + "\n- ".join(problems), file=sys.stderr)
+    msg = f"{os.path.basename(path)} check failed:\n- " + "\n- ".join(problems)
+    if is_antigravity:
+        print(json.dumps({"decision": "deny", "reason": msg}))
+        sys.exit(0)
+    print(msg, file=sys.stderr)
     sys.exit(2)

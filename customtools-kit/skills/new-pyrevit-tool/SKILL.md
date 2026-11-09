@@ -11,7 +11,7 @@ description: Scaffold a new pyRevit pushbutton in CustomTools (bundle folder, sc
    - the button name;
    - whether it changes the model. If it does, it gets a Shift+Click dry run.
    - whether it needs selection/picking.
-2. **Check the API first.** For every API member you aren't sure about in Revit 2025, follow `/revit-api-check`.
+2. **Check the API first.** For every API member you aren't sure about in Revit 2025, follow the `revit-api-check` skill.
 3. **Create the files**, mirroring `CustomTools.tab/Align.panel/Batch Align.pushbutton/`:
    - `CustomTools.tab/<Panel>.panel/<Name>.pushbutton/bundle.yaml`:
      - `title:` (use `|-` with a line break for two-line titles);
@@ -26,5 +26,5 @@ description: Scaffold a new pyRevit pushbutton in CustomTools (bundle folder, sc
      - prints a report with `output.linkify`.
    - Icons: copy `icon.png` / `icon.dark.png` from the closest existing button as placeholders, and tell the user to replace them.
 4. **Palette:** add `("<Label>", "<Panel>", "<Name>")` to `TOOLS` in `lib/customtools_palette.py`, under a fitting section. For a new panel that should be hidden, also add it to `HIDE_RIBBON_PANELS` and `SECTION_ICONS`. Remind the user that palette changes need a Revit restart.
-5. **Test:** run `/test-in-revit` if the bridge is reachable (`revit_ping`).
+5. **Test:** run the `test-in-revit` skill if the bridge is reachable (`revit_ping`).
 6. **Summarise:** list the files created and the remaining manual steps.

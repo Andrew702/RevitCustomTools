@@ -1,5 +1,4 @@
 {
-  "enabledMcpjsonServers": ["revit"],
   "permissions": {
     "allow": [
       "Bash(git status:*)",
@@ -8,32 +7,29 @@
       "Bash(git add:*)",
       "Bash(git commit:*)",
       "Bash(python tools/:*)",
-      "mcp__revit__revit_ping",
-      "mcp__revit__revit_selection",
-      "mcp__revit__revit_get_elements",
-      "mcp__revit__revit_exec",
-      "mcp__revit__pyrevit_reload",
+      "mcp__plugin_customtools-kit_revit__revit_ping",
+      "mcp__plugin_customtools-kit_revit__revit_selection",
+      "mcp__plugin_customtools-kit_revit__revit_get_elements",
+      "mcp__plugin_customtools-kit_revit__revit_exec",
+      "mcp__plugin_customtools-kit_revit__pyrevit_reload",
       "WebFetch(domain:www.revitapidocs.com)",
       "WebFetch(domain:revitapidocs.com)",
       "WebFetch(domain:docs.pyrevitlabs.io)"
     ],
     "ask": [
-      "mcp__revit__revit_exec_commit",
+      "mcp__plugin_customtools-kit_revit__revit_exec_commit",
       "Bash(git push:*)"
     ]
   },
-  "hooks": {
-    "PostToolUse": [
-      {
-        "matcher": "Edit|Write|MultiEdit",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "python \"$CLAUDE_PROJECT_DIR/tools/hooks/check_py.py\"",
-            "timeout": 20
-          }
-        ]
+  "enabledPlugins": {
+    "customtools-kit@customtools-local": true
+  },
+  "extraKnownMarketplaces": {
+    "customtools-local": {
+      "source": {
+        "source": "directory",
+        "path": "E:/Revit_Extensions/CustomTools.extension"
       }
-    ]
+    }
   }
 }
