@@ -22,7 +22,7 @@ pyRevit extension for **Revit 2025**, written by Andrew Hany. It mostly holds ME
 
 ## Palette registration (important)
 To show a new button in the palette, add a `(label, panel, button)` entry to `TOOLS` in `lib/customtools_palette.py`.
-- Its panel name must be in `HIDE_RIBBON_PANELS` if that panel should stay hidden on the ribbon.
+- Keep `HIDE_RIBBON_PANELS` empty. Revit refuses `PostCommand` for a button in a hidden panel ("cannot be invoked in this context"), so its palette tile would silently do nothing.
 - Folder names are given without the `.panel` / `.pushbutton` suffix.
 - Changes to the palette module need a **Revit restart**. pyRevit Reload is not enough.
 

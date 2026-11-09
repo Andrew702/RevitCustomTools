@@ -8,11 +8,11 @@ How it works
 - startup.py calls start() on every pyRevit load.
   * The first time per Revit session it starts Selection History recording
     and registers the dockable palette.
-  * Every time, it hides the ribbon panels listed in HIDE_RIBBON_PANELS, so
-    the CustomTools tab shows only the "Open Palette" button.
+  * Every time, it hides the ribbon panels listed in HIDE_RIBBON_PANELS
+    (kept empty: see the note there).
 - Your existing tools keep living in their own pushbutton folders (Align.panel,
-  Selection.panel). Their ribbon panels are only hidden, not removed, so the
-  palette can run them with PostCommand exactly as if you'd clicked them.
+  Selection.panel). The palette runs them with PostCommand exactly as if you'd
+  clicked them, which only works while their ribbon panel is visible.
 - Anything the palette does in the model goes through an ExternalEvent,
   because a dockable panel is modeless.
 - Layout and styles live in customtools_palette.xaml. Colours there are
@@ -87,7 +87,9 @@ SECTION_ICON_DEFAULT = u""
 
 # Ribbon panels to hide (their buttons still work from the palette).
 # Set to [] to keep the full ribbon visible as a backup.
-HIDE_RIBBON_PANELS = ["Align", "Selection", "Measure"]
+# Keep this empty: Revit refuses PostCommand ("cannot be invoked in this
+# context") for buttons in a hidden panel, so the palette tiles stop working.
+HIDE_RIBBON_PANELS = []
 # Theme: "auto" follows Revit's light/dark UI theme. The header button cycles
 # auto -> light -> dark and the choice is remembered.
 DEFAULT_THEME = "auto"

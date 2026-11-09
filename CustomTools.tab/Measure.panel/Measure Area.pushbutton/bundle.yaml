@@ -7,7 +7,8 @@ tooltip: >-
   With elements selected (rooms, spaces, floors, ceilings, filled regions,
   duct surface area...): shows their total area by category.
 
-  With nothing selected: click the corners in the view, then press Esc to
-  finish. Shows area and perimeter. Works in plans, sections and drafting
-  views. Nothing is added to the model.
+  With nothing selected: draw a rectangle (2 clicks) or a polyline (click
+  corners, Esc or click the first corner to finish). The area shows in the
+  status bar as you draw. Works in plans, sections and drafting views.
+  Nothing is added to the model.
 author: Andrew Hany
