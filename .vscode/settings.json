@@ -1,0 +1,19 @@
+{
+  "python.analysis.extraPaths": [
+    "${env:APPDATA}/pyRevit-Master/pyrevitlib",
+    "${env:APPDATA}/pyRevit-Master/site-packages",
+    "${workspaceFolder}/CustomTools.tab/lib",
+    "${workspaceFolder}/lib",
+    "E:/Revit_Extensions/_stubs"
+  ],
+  "python.analysis.typeCheckingMode": "basic",
+  "python.analysis.diagnosticSeverityOverrides": {
+    "reportMissingImports": "none",
+    "reportMissingModuleSource": "none",
+    "reportAttributeAccessIssue": "none",
+    "reportUndefinedVariable": "warning"
+  },
+  "files.associations": {
+    "*.xaml": "xml"
+  }
+}

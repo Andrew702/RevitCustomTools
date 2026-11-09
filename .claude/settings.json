@@ -1,0 +1,39 @@
+{
+  "enabledMcpjsonServers": ["revit"],
+  "permissions": {
+    "allow": [
+      "Bash(git status:*)",
+      "Bash(git diff:*)",
+      "Bash(git log:*)",
+      "Bash(git add:*)",
+      "Bash(git commit:*)",
+      "Bash(python tools/:*)",
+      "mcp__revit__revit_ping",
+      "mcp__revit__revit_selection",
+      "mcp__revit__revit_get_elements",
+      "mcp__revit__revit_exec",
+      "mcp__revit__pyrevit_reload",
+      "WebFetch(domain:www.revitapidocs.com)",
+      "WebFetch(domain:revitapidocs.com)",
+      "WebFetch(domain:docs.pyrevitlabs.io)"
+    ],
+    "ask": [
+      "mcp__revit__revit_exec_commit",
+      "Bash(git push:*)"
+    ]
+  },
+  "hooks": {
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write|MultiEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python \"$CLAUDE_PROJECT_DIR/tools/hooks/check_py.py\"",
+            "timeout": 20
+          }
+        ]
+      }
+    ]
+  }
+}
