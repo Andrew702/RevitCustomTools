@@ -1,0 +1,6 @@
+title: Check Refs
+tooltip: >-
+  Lists which selected families have Left / Right / Front / Back and centre
+  references set (Is Reference), so Batch Align can match faces exactly.
+  Changes nothing in the model.
+author: Andrew Hany

@@ -1,0 +1,16 @@
+title: Batch Align
+tooltip: >-
+  Align the matching face of many elements to ONE reference and lock them to it.
+
+  1) Select the elements to align (ducts, dampers, fittings...).
+  2) Click Batch Align.
+  3) Click the anchor (a component, duct, wall or reference plane).
+  4) For a component, click near the line to align to.
+
+  Each element only moves where it is free to: open duct ends extend/trim,
+  inline accessories slide along their duct, free elements move. Anything
+  that can't move is skipped and listed in the report. Orientation is not
+  changed - use Batch Align + Orient for that.
+
+  Shift+Click: dry run (report only, nothing changes).
+author: Andrew Hany

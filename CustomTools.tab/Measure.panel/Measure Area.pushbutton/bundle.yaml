@@ -1,0 +1,13 @@
+title: |-
+  Measure
+  Area
+tooltip: >-
+  Quick area measure.
+
+  With elements selected (rooms, spaces, floors, ceilings, filled regions,
+  duct surface area...): shows their total area by category.
+
+  With nothing selected: click the corners in the view, then press Esc to
+  finish. Shows area and perimeter. Works in plans, sections and drafting
+  views. Nothing is added to the model.
+author: Andrew Hany
