@@ -1,0 +1,10 @@
+title: |-
+  Measure
+  Rectangle
+tooltip: >-
+  Quick area check: click two opposite corners in the view to get the area,
+  width x height and perimeter of the rectangle.
+
+  Works in plans, ceilings, sections, elevations and drafting views.
+  Nothing is added to the model.
+author: Andrew Hany

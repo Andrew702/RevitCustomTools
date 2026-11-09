@@ -1,0 +1,11 @@
+title: |-
+  Measure
+  Polyline
+tooltip: >-
+  Quick area check: click the corners of any shape in the view. The area and
+  perimeter show in the status bar as you draw. Press Esc or click the first
+  corner to finish.
+
+  Works in plans, ceilings, sections, elevations and drafting views.
+  Nothing is added to the model.
+author: Andrew Hany

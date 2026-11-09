@@ -9,6 +9,8 @@ from __future__ import print_function
 import math
 
 from pyrevit import DB
+from Autodesk.Revit.UI.Selection import ISelectionFilter
+from System.Collections.Generic import List
 
 # --------------------------------------------------------------------------
 # Constants
@@ -86,6 +88,23 @@ def category_name(el):
     return el.Category.Name if el.Category else "-"
 
 
+def bbox_center(el):
+    """Centre of the element's model bounding box, or None."""
+    bb = el.get_BoundingBox(None)
+    if bb is None:
+        return None
+    return bb.Min.Add(bb.Max).Multiply(0.5)
+
+
+class AlignableFilter(ISelectionFilter):
+    """Pick filter: ducts/pipes and family instances."""
+    def AllowElement(self, el):
+        return isinstance(el, (DB.MEPCurve, DB.FamilyInstance))
+
+    def AllowReference(self, ref, pt):
+        return False
+
+
 # --------------------------------------------------------------------------
 # Failure handling: warnings are swallowed (and logged), errors roll back
 # --------------------------------------------------------------------------
@@ -96,14 +115,17 @@ class FailureCollector(DB.IFailuresPreprocessor):
 
     def PreprocessFailures(self, accessor):
         has_error = False
+        has_warning = False
         for msg in accessor.GetFailureMessages():
             text = msg.GetDescriptionText()
             if msg.GetSeverity() == DB.FailureSeverity.Warning:
                 self.warnings.append(text)
-                accessor.DeleteWarning(msg)
+                has_warning = True
             else:
                 self.errors.append(text)
                 has_error = True
+        if has_warning:
+            accessor.DeleteAllWarnings()
         if has_error:
             return DB.FailureProcessingResult.ProceedWithRollBack
         return DB.FailureProcessingResult.Continue
@@ -122,10 +144,14 @@ def start_transaction(doc, name, collector):
 # --------------------------------------------------------------------------
 # Geometry probing
 # --------------------------------------------------------------------------
-def probe_plane(doc, ref):
+def probe_plane(doc, ref, trash=None):
     """Global (origin, normal) of a planar reference (face or family
     reference plane). Uses a temporary SketchPlane, so it MUST be called
     inside an open transaction. Returns None if the reference is not planar.
+
+    trash: None deletes the sketch plane right away. A list collects its id
+    instead, for one batched delete (flush_trash), or for nothing at all
+    when the transaction is rolled back anyway.
     """
     try:
         sp = DB.SketchPlane.Create(doc, ref)
@@ -135,10 +161,28 @@ def probe_plane(doc, ref):
         pl = sp.GetPlane()
         return (pl.Origin, pl.Normal)
     finally:
-        try:
-            doc.Delete(sp.Id)
-        except Exception:
-            pass
+        if trash is not None:
+            trash.append(sp.Id)
+        else:
+            try:
+                doc.Delete(sp.Id)
+            except Exception:
+                pass
+
+
+def flush_trash(doc, trash):
+    """Delete the sketch planes collected by probe_plane in one call."""
+    if not trash:
+        return
+    try:
+        doc.Delete(List[DB.ElementId](trash))
+    except Exception:
+        for eid in trash:
+            try:
+                doc.Delete(eid)
+            except Exception:
+                pass
+    del trash[:]
 
 
 def _collect_solids(geo, transform, out):
@@ -263,107 +307,10 @@ class Hub(object):
         self.orient_src = None     # element the orientation is taken from
 
 
-def _coplanar(plane, origin, n):
-    if plane is None:
-        return False
-    o, nn = plane
-    if not is_parallel(nn, n):
-        return False
-    return abs(origin.Subtract(o).DotProduct(n)) < TOL
-
-
-def resolve_hub(doc, el, picked_ref):
-    """Build the Hub from the picked face. Raises SkipElement with a
-    user-facing message if the face can't be used."""
-    hub = Hub()
-    hub.elem = el
-    hub.picked_ref = picked_ref
-    hub.lock_ref = picked_ref
-
-    geo = el.GetGeometryObjectFromReference(picked_ref)
-    if not isinstance(geo, DB.PlanarFace):
-        raise SkipElement("The picked face is not flat. Pick a flat face "
-                          "that shows as a straight line in plan.")
-
-    # Outward normal: the picked face may be in symbol or world coordinates
-    gp = picked_ref.GlobalPoint
-    transforms = [DB.Transform.Identity]
-    if isinstance(el, DB.FamilyInstance):
-        transforms.append(el.GetTotalTransform())
-    normal = None
-    if gp is not None:
-        for tf in transforms:
-            pr = geo.Project(tf.Inverse.OfPoint(gp))
-            if pr is not None and pr.Distance < 1e-4:
-                normal = tf.OfVector(geo.FaceNormal).Normalize()
-                break
-
-    t = DB.Transaction(doc, "MEP Align - probe reference")
-    t.Start()
-    try:
-        plane = probe_plane(doc, picked_ref)
-        if normal is None:
-            normal = plane[1] if plane else transforms[-1].OfVector(geo.FaceNormal)
-        origin = gp
-        if origin is None:
-            origin = plane[0] if plane else transforms[-1].OfPoint(geo.Origin)
-
-        if abs(normal.Normalize().Z) > PERP_TOL:
-            raise SkipElement("The picked face is not vertical, so it can't "
-                              "be aligned in a plan view. Pick a face that "
-                              "shows as a line in plan.")
-        hub.n = flatten(normal)
-        hub.origin = origin
-        hub.lock_normal = hub.n
-
-        try:
-            hub.stable = picked_ref.ConvertToStableRepresentation(doc)
-        except Exception:
-            hub.stable = None
-
-        # Prefer a named family reference that lies on the picked face
-        if isinstance(el, DB.FamilyInstance):
-            found = False
-            for label, rtype in PLAN_REF_TYPES:
-                for r in el.GetReferences(rtype):
-                    pl = probe_plane(doc, r)
-                    if _coplanar(pl, hub.origin, hub.n):
-                        hub.key = ("type", rtype, label)
-                        hub.key_label = label
-                        hub.lock_ref = r
-                        hub.lock_normal = pl[1]
-                        found = True
-                        break
-                if found:
-                    break
-            if not found:
-                for rtype in NAMED_REF_TYPES:
-                    for r in el.GetReferences(rtype):
-                        try:
-                            name = el.GetReferenceName(r)
-                        except Exception:
-                            name = None
-                        if not name:
-                            continue
-                        pl = probe_plane(doc, r)
-                        if _coplanar(pl, hub.origin, hub.n):
-                            hub.key = ("name", name)
-                            hub.key_label = name
-                            hub.lock_ref = r
-                            hub.lock_normal = pl[1]
-                            found = True
-                            break
-                    if found:
-                        break
-    finally:
-        t.RollBack()
-    return hub
-
-
 # --------------------------------------------------------------------------
 # Matching a target's face to the hub face
 # --------------------------------------------------------------------------
-def _named_match(doc, hub, el):
+def _named_match(doc, hub, el, trash=None):
     if hub.key is None:
         return None
     refs = []
@@ -377,7 +324,7 @@ def _named_match(doc, hub, el):
         except Exception:
             refs = []
     for r in refs:
-        pl = probe_plane(doc, r)
+        pl = probe_plane(doc, r, trash)
         if pl is None:
             continue
         if not is_parallel(pl[1], hub.n):
@@ -390,7 +337,7 @@ def _named_match(doc, hub, el):
     return None
 
 
-def _same_type_match(doc, hub, el):
+def _same_type_match(doc, hub, el, trash=None):
     if hub.stable is None or not isinstance(hub.elem, DB.FamilyInstance):
         return None
     if el.GetTypeId() != hub.elem.GetTypeId():
@@ -403,15 +350,16 @@ def _same_type_match(doc, hub, el):
             doc, el.UniqueId + hub.stable[len(uid):])
     except Exception:
         return None
-    pl = probe_plane(doc, r)
+    pl = probe_plane(doc, r, trash)
     if pl is None or not is_parallel(pl[1], hub.n):
         return None
     return Match(r, pl[0], pl[1], "same type")
 
 
-def resolve_target(doc, view, hub, el):
+def resolve_target(doc, view, hub, el, trash=None):
     """Find the face on `el` that corresponds to the hub face.
-    Must run inside an open transaction (probing)."""
+    Must run inside an open transaction (probing). See probe_plane for
+    `trash`."""
     if isinstance(el, DB.MEPCurve):
         m = outermost_face(el, view, hub.n, largest_only=False)
         if m is None:
@@ -420,10 +368,10 @@ def resolve_target(doc, view, hub, el):
         m.method = "duct face"
         return m
 
-    m = _named_match(doc, hub, el)
+    m = _named_match(doc, hub, el, trash)
     if m is not None:
         return m
-    m = _same_type_match(doc, hub, el)
+    m = _same_type_match(doc, hub, el, trash)
     if m is not None:
         return m
     m = outermost_face(el, view, hub.n, largest_only=True)
@@ -539,9 +487,9 @@ def _rotation_point(el):
     loc = el.Location
     if isinstance(loc, DB.LocationPoint):
         return loc.Point
-    bb = el.get_BoundingBox(None)
-    if bb is not None:
-        return bb.Min.Add(bb.Max).Multiply(0.5)
+    ctr = bbox_center(el)
+    if ctr is not None:
+        return ctr
     raise SkipElement("No insertion point - can't turn it")
 
 
@@ -710,17 +658,23 @@ class Result(object):
 
 def _align_inside(doc, view, hub, el, res, do_lock):
     orient_element(doc, hub, el, res)      # no-op unless hub.orient_facing
-    m = resolve_target(doc, view, hub, el)
+    # Probe sketch planes are deleted in one call per resolve. They must be
+    # gone before the move, or Revit would drag them along with the element.
+    trash = []
+    m = resolve_target(doc, view, hub, el, trash)
+    flush_trash(doc, trash)
     res.method = m.method
     dist = hub.origin.Subtract(m.origin).DotProduct(hub.n)
 
     if abs(dist) > TOL:
         if isinstance(el, DB.MEPCurve):
             action = _move_mep_curve(doc, el, hub.n, dist)
+            doc.Regenerate()
         else:
+            # Regenerates itself (it checks the connections after moving)
             action = _move_family_instance(doc, el, hub.n, dist)
-        doc.Regenerate()
-        m = resolve_target(doc, view, hub, el)       # fresh reference
+        m = resolve_target(doc, view, hub, el, trash)    # fresh reference
+        flush_trash(doc, trash)
         resid = hub.origin.Subtract(m.origin).DotProduct(hub.n)
         if abs(resid) > TOL:
             raise SkipElement("Could not reach the position (held by its host "

@@ -1,0 +1,10 @@
+title: |-
+  Filter
+  By Type
+tooltip: >-
+  Narrow the current selection to the Family : Type entries you pick.
+
+  Select elements, click the button, then tick one or more types in the list
+  (grouped by category, searchable). Only elements of the ticked types stay
+  selected.
+author: Andrew Hany

@@ -26,14 +26,6 @@ uidoc = None
 view = None
 
 
-class AlignableFilter(ISelectionFilter):
-    def AllowElement(self, el):
-        return isinstance(el, (DB.MEPCurve, DB.FamilyInstance))
-
-    def AllowReference(self, ref, pt):
-        return False
-
-
 class AnchorFilter(ISelectionFilter):
     def AllowElement(self, el):
         return isinstance(el, (DB.MEPCurve, DB.FamilyInstance,
@@ -57,13 +49,6 @@ class Candidate(object):
         self.dist = None
 
 
-def bbox_center(el):
-    bb = el.get_BoundingBox(None)
-    if bb is None:
-        return None
-    return bb.Min.Add(bb.Max).Multiply(0.5)
-
-
 def flat_point(p):
     return DB.XYZ(p.X, p.Y, 0.0)
 
@@ -80,12 +65,14 @@ def same_plane(a, b):
 
 def anchor_candidates(anchor):
     """Every vertical reference / face of the anchor, as global planes.
-    Must run inside an open transaction (probing)."""
+    Must run inside an open transaction that is rolled back (probing):
+    the probe sketch planes are left for the rollback to remove."""
     cands = []
+    trash = []
     if isinstance(anchor, DB.FamilyInstance):
         for label, rtype in core.PLAN_REF_TYPES:
             for r in anchor.GetReferences(rtype):
-                pl = core.probe_plane(doc, r)
+                pl = core.probe_plane(doc, r, trash)
                 if pl and abs(pl[1].Normalize().Z) < core.PERP_TOL:
                     cands.append(Candidate(r, pl[0], core.flatten(pl[1]),
                                            ("type", rtype, label), label, False))
@@ -97,7 +84,7 @@ def anchor_candidates(anchor):
                     name = None
                 if not name:
                     continue
-                pl = core.probe_plane(doc, r)
+                pl = core.probe_plane(doc, r, trash)
                 if pl and abs(pl[1].Normalize().Z) < core.PERP_TOL:
                     cands.append(Candidate(r, pl[0], core.flatten(pl[1]),
                                            ("name", name), name, False))
@@ -123,7 +110,7 @@ def hub_from_reference_plane(rp, targets):
 
     # No "front" on a reference plane: make n point from the targets
     # toward the plane, so the target faces that face the plane are used.
-    centers = [c for c in (bbox_center(t) for t in targets) if c is not None]
+    centers = [c for c in (core.bbox_center(t) for t in targets) if c is not None]
     if centers:
         c = centers[0]
         for p in centers[1:]:
@@ -169,7 +156,7 @@ def hub_from_component(anchor, click):
         n = face.n
     else:
         n = chosen.n
-        ctr = bbox_center(anchor)
+        ctr = core.bbox_center(anchor)
         if ctr is not None and chosen.origin.Subtract(ctr).DotProduct(n) < 0:
             n = n.Negate()
 
@@ -210,18 +197,39 @@ def set_orientation_source(hub, anchor, targets):
     return None
 
 
-def ensure_work_plane():
-    """PickPoint needs a work plane on the view (normal plans have one)."""
-    if view.SketchPlane is not None:
-        return
-    level = view.GenLevel
-    z = level.Elevation if level is not None else 0.0
-    t = DB.Transaction(doc, "Set work plane for Batch Align")
-    t.Start()
-    sp = DB.SketchPlane.Create(
-        doc, DB.Plane.CreateByNormalAndOrigin(DB.XYZ.BasisZ, DB.XYZ(0, 0, z)))
-    view.SketchPlane = sp
-    t.Commit()
+def pick_click_point(prompt):
+    """PickPoint, or None on Esc. PickPoint needs a work plane on the view
+    (normal plans have one). If it has none, a temporary one is set inside a
+    TransactionGroup that is rolled back, so nothing stays in the model and
+    nothing goes on the Undo list (keeps Shift+Click truly dry)."""
+    tg = None
+    if view.SketchPlane is None:
+        tg = DB.TransactionGroup(doc, "Batch Align - work plane")
+        tg.Start()
+        level = view.GenLevel
+        # ProjectElevation = internal Z (Elevation depends on the level's base)
+        z = level.ProjectElevation if level is not None else 0.0
+        t = DB.Transaction(doc, "Set work plane for Batch Align")
+        t.Start()
+        try:
+            view.SketchPlane = DB.SketchPlane.Create(
+                doc, DB.Plane.CreateByNormalAndOrigin(DB.XYZ.BasisZ,
+                                                      DB.XYZ(0, 0, z)))
+            t.Commit()
+        except Exception:
+            if t.HasStarted() and not t.HasEnded():
+                t.RollBack()
+    try:
+        if view.SketchPlane is None:
+            forms.alert("Couldn't set a work plane in this view (is it owned "
+                        "by another user?). Try another plan view.")
+            return None
+        return uidoc.Selection.PickPoint(prompt)
+    except OperationCanceledException:
+        return None
+    finally:
+        if tg is not None and tg.HasStarted() and not tg.HasEnded():
+            tg.RollBack()
 
 
 # --------------------------------------------------------------------------
@@ -246,7 +254,7 @@ def run(orient=False):
     if not targets:
         try:
             refs = uidoc.Selection.PickObjects(
-                ObjectType.Element, AlignableFilter(),
+                ObjectType.Element, core.AlignableFilter(),
                 "Select the elements to align, then click Finish")
             targets = [doc.GetElement(r) for r in refs]
         except OperationCanceledException:
@@ -265,11 +273,9 @@ def run(orient=False):
 
     click = None
     if not isinstance(hub_elem, DB.ReferencePlane):
-        ensure_work_plane()
-        try:
-            click = uidoc.Selection.PickPoint(
-                "Click NEAR the line of that element to align to - Esc to cancel")
-        except OperationCanceledException:
+        click = pick_click_point(
+            "Click NEAR the line of that element to align to - Esc to cancel")
+        if click is None:
             script.exit()
 
     targets = [t for t in targets if t.Id != hub_elem.Id]
@@ -281,6 +287,7 @@ def run(orient=False):
     results = []
     click_dist = None
     orient_src = None
+    cancelled = False
     tg = DB.TransactionGroup(doc, tool_name)
     tg.Start()
     try:
@@ -300,6 +307,7 @@ def run(orient=False):
                                cancellable=True) as pb:
             for i, el in enumerate(targets):
                 if pb.cancelled:
+                    cancelled = True
                     break
                 results.append(core.align_element(doc, view, hub, el))
                 pb.update_progress(i + 1, len(targets))
@@ -322,6 +330,11 @@ def run(orient=False):
     output.set_title(tool_name)
     if dry_run:
         output.print_md("## DRY RUN - nothing was changed")
+    if cancelled:
+        output.print_md(u"**Cancelled after {} of {} elements.** The ones "
+                        u"listed below were {}; the rest were not touched."
+                        .format(len(results), len(targets),
+                                u"checked only" if dry_run else u"processed"))
 
     anchor_text = output.linkify(hub_elem.Id)
     if not isinstance(hub_elem, DB.ReferencePlane):

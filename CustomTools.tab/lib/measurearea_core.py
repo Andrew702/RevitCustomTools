@@ -1,13 +1,11 @@
 # -*- coding: utf-8 -*-
-"""Core logic for the "Measure Area" button.
+"""Core logic for the "Measure Rectangle" and "Measure Polyline" buttons.
 
-Two ways to measure:
-- Selection: elements with an area (rooms, spaces, areas, floors, ceilings,
-  roofs, walls, filled regions, duct/pipe surface area...) are summed and
-  broken down by category.
-- Drawing: a quick rectangle (2 clicks) or polyline (click corners) drawn in
-  the active view. Area and perimeter are shown while you draw (status bar)
-  and at the end (dialog).
+Draw a shape in the active view and get its area and perimeter:
+- Rectangle: 2 clicks on opposite corners.
+- Polyline: click the corners; Esc or click corner 1 to finish. Area and
+  perimeter show in the status bar while you draw.
+The result shows in a dialog ("Measure again" repeats the same shape).
 
 Preview lines and the work plane live inside a TransactionGroup that is
 always rolled back: nothing stays in the model and nothing goes on Undo.
@@ -16,9 +14,7 @@ Revit 2025 + pyRevit, IronPython 2.7 compatible. Internal units are feet.
 """
 from __future__ import print_function
 
-from collections import OrderedDict
-
-from pyrevit import DB, forms, script
+from pyrevit import revit, DB, forms, script
 from Autodesk.Revit.UI.Selection import ObjectSnapTypes
 from Autodesk.Revit.Exceptions import OperationCanceledException
 
@@ -28,12 +24,6 @@ SNAPS = (ObjectSnapTypes.Endpoints | ObjectSnapTypes.Intersections |
          ObjectSnapTypes.Midpoints | ObjectSnapTypes.Nearest |
          ObjectSnapTypes.Perpendicular | ObjectSnapTypes.Centers |
          ObjectSnapTypes.Quadrants)
-
-AREA_PARAMS = [
-    DB.BuiltInParameter.ROOM_AREA,               # rooms, spaces, areas
-    DB.BuiltInParameter.HOST_AREA_COMPUTED,      # floors, ceilings, roofs, walls
-    DB.BuiltInParameter.RBS_CURVE_SURFACE_AREA,  # duct / pipe surface area
-]
 
 OPT_RECT = u"Rectangle"
 OPT_POLY = u"Polyline"
@@ -70,60 +60,6 @@ def copy(text):
         script.clipboard_copy(text)
     except Exception:
         pass
-
-
-# --- Mode 1: sum of selected elements ----------------------------------------
-def element_area(el):
-    for bip in AREA_PARAMS:
-        p = el.get_Parameter(bip)
-        if p is not None and p.HasValue and p.StorageType == DB.StorageType.Double:
-            if p.AsDouble() > 0:
-                return p.AsDouble()
-    p = el.LookupParameter("Area")                 # filled regions, families
-    if p is not None and p.HasValue and p.StorageType == DB.StorageType.Double:
-        try:
-            if p.Definition.GetDataType() == DB.SpecTypeId.Area and p.AsDouble() > 0:
-                return p.AsDouble()
-        except Exception:
-            pass
-    return None
-
-
-def sum_selection(doc, ids):
-    """Returns (total, {category: (count, area)}, skipped) or None if no areas."""
-    by_cat = OrderedDict()
-    total, skipped = 0.0, 0
-    for eid in ids:
-        el = doc.GetElement(eid)
-        a = element_area(el) if el is not None else None
-        if a is None:
-            skipped += 1
-            continue
-        cat = el.Category.Name if el.Category is not None else "Other"
-        n, s = by_cat.get(cat, (0, 0.0))
-        by_cat[cat] = (n + 1, s + a)
-        total += a
-    if not by_cat:
-        return None
-    return total, by_cat, skipped
-
-
-def report_selection(result):
-    """Shows the totals. Returns True if the user wants to draw instead."""
-    total, by_cat, skipped = result
-    lines = []
-    for cat, (n, a) in sorted(by_cat.items(), key=lambda kv: -kv[1][1]):
-        lines.append(u"{}  ({}):  {}".format(cat, n, sqm(a)))
-    if skipped:
-        lines.append(u"")
-        lines.append(u"{} selected element(s) have no area and were left out."
-                     .format(skipped))
-    choice = forms.alert(u"Total: {}".format(sqm(total)), title=TITLE,
-                         sub_msg=u"\n".join(lines), warn_icon=False,
-                         options=["Copy total", "Draw a shape to measure", "Close"])
-    if choice == "Copy total":
-        copy(area_number(total))
-    return choice == "Draw a shape to measure"
 
 
 # --- Geometry ----------------------------------------------------------------
@@ -247,7 +183,7 @@ def _pick(uidoc, prompt):
         return None
 
 
-# --- Mode 2: draw a shape ----------------------------------------------------
+# --- Drawing a shape ----------------------------------------------------------
 def pick_rectangle(sketch, min_len):
     """Returns (corners, width, height), None if cancelled, RETRY if zero size."""
     uidoc, view = sketch.uidoc, sketch.view
@@ -313,20 +249,12 @@ def _result_dialog(text):
                        options=["Copy area", "Measure again", "Close"])
 
 
-def measure_by_drawing(doc, uidoc, view):
+def measure_by_drawing(doc, uidoc, view, mode):
+    """mode: OPT_RECT or OPT_POLY."""
     if not isinstance(view, DRAW_VIEWS):
-        forms.alert("Drawing a shape works in plan, ceiling, section, elevation "
+        forms.alert("Measuring works in plan, ceiling, section, elevation "
                     "and drafting views.\nOpen one of those and try again.",
                     title=TITLE)
-        return
-    mode = forms.alert(u"Draw the shape to measure in the view.",
-                       title=TITLE, warn_icon=False,
-                       sub_msg=u"Rectangle: click 2 opposite corners.\n"
-                               u"Polyline: click the corners. The area shows in the "
-                               u"status bar (bottom left) as you go. Press Esc or "
-                               u"click the first corner to finish.",
-                       options=[OPT_RECT, OPT_POLY, "Cancel"])
-    if mode not in (OPT_RECT, OPT_POLY):
         return
     min_len = doc.Application.ShortCurveTolerance
     while True:
@@ -369,11 +297,8 @@ def measure_by_drawing(doc, uidoc, view):
 
 
 # --- Entry point ---------------------------------------------------------------
-def run():
-    from pyrevit import revit
+def run(mode):
+    """mode: OPT_RECT (Measure Rectangle) or OPT_POLY (Measure Polyline)."""
+    # Read here, not at import: lib modules are cached between clicks.
     doc, uidoc = revit.doc, revit.uidoc
-    view = doc.ActiveView
-    ids = list(uidoc.Selection.GetElementIds())
-    summed = sum_selection(doc, ids) if ids else None
-    if summed is None or report_selection(summed):
-        measure_by_drawing(doc, uidoc, view)
+    measure_by_drawing(doc, uidoc, doc.ActiveView, mode)

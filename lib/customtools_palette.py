@@ -50,7 +50,8 @@ from System.Windows.Controls.Primitives import ToggleButton
 from System.Windows.Threading import DispatcherTimer
 
 from Autodesk.Revit.DB import (ElementId, FilteredElementCollector, TextNote,
-                               IndependentTag, BuiltInCategory, ViewSheet)
+                               IndependentTag, BuiltInCategory, ViewSheet,
+                               ElementIdSetFilter)
 from Autodesk.Revit.UI import (IExternalEventHandler, ExternalEvent,
                                RevitCommandId)
 from Autodesk.Revit.UI.Events import IdlingEventArgs
@@ -77,7 +78,8 @@ TOOLS = [
         ("Advanced Filter", "Selection", "FilterByType"),
     ]),
     ("Measure", [
-        ("Measure Area", "Measure", "Measure Area"),
+        ("Rectangle", "Measure", "Measure Rectangle"),
+        ("Polyline", "Measure", "Measure Polyline"),
     ]),
 ]
 
@@ -183,14 +185,21 @@ def _revit_is_dark():
         return False
 
 
-def _summarize(doc, ids):
+def _count_categories(doc, ids):
+    """(Counter of category names, number of ids that no longer exist)."""
     counts = Counter()
+    missing = 0
     for eid in ids:
         el = doc.GetElement(eid)
         if el is None:
+            missing += 1
             continue
         cat = el.Category
         counts[cat.Name if cat is not None else "Other"] += 1
+    return counts, missing
+
+
+def _summary_parts(counts):
     parts = [u"{} {}".format(n, name) for name, n in counts.most_common(SUMMARY_TOP)]
     rest = len(counts) - SUMMARY_TOP
     if rest > 0:
@@ -511,12 +520,12 @@ def _find_text(uiapp, query, all_views, match_case, include_tags, done):
 def _visible_in(doc, view, el):
     """True if el is drawn in view (also true for a dependent view's parent text)."""
     try:
-        cat = el.Category
-        if cat is None:
+        if el.Category is None:
             return el.OwnerViewId.Equals(view.Id)
-        ids = (FilteredElementCollector(doc, view.Id).OfCategoryId(cat.Id)
-               .WhereElementIsNotElementType().ToElementIds())
-        return ids.Contains(el.Id)
+        # Collect only this one id in the view, not the whole category.
+        only = ElementIdSetFilter(List[ElementId]([el.Id]))
+        return (FilteredElementCollector(doc, view.Id).WherePasses(only)
+                .GetElementCount() > 0)
     except Exception:
         return el.OwnerViewId.Equals(view.Id)
 
@@ -593,10 +602,31 @@ class _Entry(object):
         self.doc_title = doc.Title
         self.update(ids)
 
-    def update(self, ids, touch=True):
-        self.ids = list(ids)
-        self.key = frozenset(_eid_int(i) for i in self.ids)
-        self.summary = _summarize(self.doc, self.ids)
+    def update(self, ids, touch=True, key=None):
+        """Replace the ids. With `key` (the new id set) and a small change,
+        only the added/removed elements are looked up for the summary, so a
+        Ctrl-click on a huge selection doesn't recount everything."""
+        ids = list(ids)
+        if key is None:
+            key = frozenset(_eid_int(i) for i in ids)
+        counts = None
+        if (getattr(self, "counts", None) is not None and
+                len(key ^ self.key) <= MERGE_MAX_DIFF):
+            added = [i for i in ids if _eid_int(i) not in self.key]
+            removed = [i for i in self.ids if _eid_int(i) not in key]
+            plus, _ = _count_categories(self.doc, added)
+            minus, gone = _count_categories(self.doc, removed)
+            if not gone:            # a deleted element can't be uncounted
+                counts = self.counts.copy()
+                counts.update(plus)
+                counts.subtract(minus)
+                counts = +counts    # drop zero / negative entries
+        if counts is None:
+            counts, _ = _count_categories(self.doc, ids)
+        self.ids = ids
+        self.key = key
+        self.counts = counts
+        self.summary = _summary_parts(counts)
         if touch or not hasattr(self, "time"):
             self.touch()
 
@@ -660,8 +690,9 @@ class _Session(object):
                     self.active = None
                     self.notify()
                 return
-            self._record(doc, ids, key, prev)
-            self.notify()
+            # Only redraw the palette when the history actually changed.
+            if self._record(doc, ids, key, prev):
+                self.notify()
         except Exception as ex:
             logger.debug("Selection History: {}".format(ex))
 
@@ -680,30 +711,35 @@ class _Session(object):
             self.entries.insert(0, entry)
 
     def _record(self, doc, ids, key, prev):
+        """Update the history for a new selection. Returns True if anything
+        shown in the palette changed."""
         # Same set as an existing entry (e.g. its Select button): highlight it.
         # It only moves to the top if "Move reselected entry to top" is on.
         hit = self._find(doc, key)
         if hit is not None:
+            changed = self.active is not hit
             if self.move_to_top:
                 self._to_top(hit)
                 hit.touch()
+                changed = True      # order and/or time shown changed
             self.active = hit
-            return
+            return changed
         # Small Ctrl/Shift-click edit of the entry you had selected: update it.
         base = self._find(prev[0], prev[1]) if prev is not None else None
         if base is not None and _same_doc(base.doc, doc):
             diff = key ^ base.key
             if (key >= base.key or key <= base.key) and 0 < len(diff) <= MERGE_MAX_DIFF:
-                base.update(ids)
+                base.update(ids, key=key)
                 if self.move_to_top:
                     self._to_top(base)
                 self.active = base
-                return
+                return True
         entry = _Entry(self._next_number, doc, ids)
         self._next_number += 1
         self.entries.insert(0, entry)
         del self.entries[MAX_ENTRIES:]
         self.active = entry
+        return True
 
     def set_move_to_top(self, value):
         self.move_to_top = bool(value)
