@@ -33,7 +33,17 @@ clr.AddReference("PresentationFramework")
 clr.AddReference("PresentationCore")
 clr.AddReference("WindowsBase")
 
-from System import AppDomain, EventHandler, Uri, TimeSpan
+
+try:
+    clr.AddReference("System.Private.Uri")   # .NET 8 (Revit 2025+)
+except Exception:
+    clr.AddReference("System")               # .NET Framework (Revit 2024 and older)
+from System import Uri, UriKind              # keep whatever names line 36 already imported
+
+
+
+
+from System import AppDomain, EventHandler, TimeSpan
 from System.Collections.Generic import List
 from System.Windows import (Thickness, FontWeights, VerticalAlignment,
                             HorizontalAlignment, TextWrapping, TextTrimming,
