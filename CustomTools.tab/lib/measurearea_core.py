@@ -7,12 +7,18 @@ Draw a shape in the active view and get its area and perimeter:
   perimeter show in the status bar while you draw.
 The result shows in a dialog ("Measure again" repeats the same shape).
 
-Preview lines and the work plane live inside a TransactionGroup that is
-always rolled back: nothing stays in the model and nothing goes on Undo.
+Preview lines (and a temporary work plane, only when the view has no usable
+one) live inside a TransactionGroup that is always rolled back: nothing stays
+in the model and nothing goes on Undo. The view itself is left alone when it
+already has a work plane in its own plane: changing the view's work plane makes
+Revit redraw the whole view on set AND on rollback, which froze heavy models
+for several seconds after the result dialog closed.
 
 Revit 2025 + pyRevit, IronPython 2.7 compatible. Internal units are feet.
 """
 from __future__ import print_function
+
+import time
 
 from pyrevit import revit, DB, forms, script
 from Autodesk.Revit.UI.Selection import ObjectSnapTypes
@@ -104,23 +110,37 @@ def rectangle_corners(view, p1, p2):
 
 # --- Temporary drawing -------------------------------------------------------
 class Sketch(object):
-    """Preview lines and a work plane that are always rolled back."""
+    """Preview lines (and a work plane if needed) that are always rolled back.
+    The TransactionGroup starts only on the first change, so a cancelled pick
+    leaves nothing to roll back."""
 
     def __init__(self, doc, uidoc, view):
         self.doc, self.uidoc, self.view = doc, uidoc, view
         self.group = DB.TransactionGroup(doc, TITLE)
 
+    def _tx(self, name, action):
+        if not self.group.HasStarted():
+            self.group.Start()
+        return _run_tx(self.doc, name, action)
+
     def start(self):
         """Returns False if no usable work plane could be set."""
-        self.group.Start()
+        t0 = time.time()
         doc, view = self.doc, self.view
+        if _plane_ok(view):
+            logger.debug("Measure Area: view work plane reused (%.3f s)",
+                         time.time() - t0)
+            return True
 
-        # Use our own plane in the view's plane, so picked points never land
-        # on some unrelated work plane the view already had.
+        # No plane, or one off the view's plane: use our own in the view's
+        # plane, so picked points never land on some unrelated work plane.
         def set_plane():
             view.SketchPlane = DB.SketchPlane.Create(doc, view_plane(view))
 
-        if _run_tx(doc, TITLE + " - work plane", set_plane):
+        ok = self._tx(TITLE + " - work plane", set_plane)
+        logger.debug("Measure Area: temporary work plane set=%s (%.3f s)",
+                     ok, time.time() - t0)
+        if ok:
             return True
         # e.g. a workshared view owned by someone else: keep its own plane.
         return view.SketchPlane is not None
@@ -128,6 +148,7 @@ class Sketch(object):
     def draw(self, segments, remove=None):
         """Draws (a, b) preview segments and deletes the ids in `remove`.
         Returns the new ids, one per segment (None where a line failed)."""
+        t0 = time.time()
         doc, view = self.doc, self.view
         ids = []
 
@@ -145,17 +166,37 @@ class Sketch(object):
                     logger.debug("Preview line failed: %s", ex)
                     ids.append(None)
 
-        if not _run_tx(doc, TITLE + " - preview", action):
+        if not self._tx(TITLE + " - preview", action):
             ids = [None] * len(segments)    # preview only; measuring still works
         self.uidoc.RefreshActiveView()
+        logger.debug("Measure Area: preview draw (%d segs) %.3f s",
+                     len(segments), time.time() - t0)
         return ids
 
     def close(self):
+        t0 = time.time()
         try:
             if self.group.HasStarted() and not self.group.HasEnded():
                 self.group.RollBack()
         except Exception as ex:
             logger.warning("Measure Area: could not roll back preview: %s", ex)
+        logger.debug("Measure Area: rollback %.3f s", time.time() - t0)
+
+
+def _plane_ok(view):
+    """True if the view already has a work plane lying in the view's plane
+    (normal plans have their level's plane), so it can be used as is."""
+    sp = view.SketchPlane
+    if sp is None:
+        return False
+    try:
+        have, want = sp.GetPlane(), view_plane(view)
+    except Exception:
+        return False
+    if abs(have.Normal.DotProduct(want.Normal)) < 1.0 - 1e-9:
+        return False
+    # Same plane: origins are within a hair of each other along the normal.
+    return abs((have.Origin - want.Origin).DotProduct(want.Normal)) < 1e-6
 
 
 def _run_tx(doc, name, action):
