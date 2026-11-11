@@ -6,6 +6,8 @@
                                     type) plus lazily read property values
     PROPS / PROP_BY_KEY          -> the property registry (sizes, length,
                                     orientation, level, elevation, ...)
+    discover_params(ds)          -> ParamProp for every instance / type
+                                    parameter found on the scoped elements
     Rule                         -> one "property op value" condition
     parse_length / fmt_length    -> project display units <-> internal feet
     load_presets / save_presets  -> JSON presets shared across projects
@@ -24,6 +26,10 @@ To add a filterable property, append a Prop to PROPS. Its getter takes
   kind "length" -> feet, kind "angle" -> degrees, kind "text" -> a string,
 or None when the element doesn't have that property. `ctx` is the Dataset's
 Context (doc, Project Base Point elevation, level-name and bounding-box caches).
+
+"Any parameter" rules use ParamProp, built on demand by discover_params()
+(or from a saved preset). Their kinds add "measure" (a Double with a unit,
+compared in the project's display units) and "number" (unitless).
 """
 from __future__ import print_function
 
@@ -33,6 +39,8 @@ import math
 import os
 import re
 import time
+
+from collections import OrderedDict
 
 import clr
 import System
@@ -163,7 +171,16 @@ class Context(object):
         self.doc = doc
         self._levels = {}
         self._bboxes = {}
+        self._cache = {}
         self._pbp_z = None
+
+    def cached(self, key, fn):
+        """fn() once per key (used for type parameters: one read per type)."""
+        try:
+            return self._cache[key]
+        except KeyError:
+            v = self._cache[key] = fn()
+            return v
 
     @property
     def pbp_z(self):
@@ -447,13 +464,18 @@ class Prop(object):
         self.key = key
         self.label = label
         self.kind = kind            # "length" | "angle" | "text"
+                                    # (+ "measure" | "number" on ParamProp)
         self.getter = getter
         self.hint = hint
         self.period = period        # 180 / 360 for wrapping angles
 
     @property
     def numeric(self):
-        return self.kind in ("length", "angle")
+        return self.kind in ("length", "angle", "measure", "number")
+
+    def same(self, v, a):
+        """= / != when the rule has no tolerance (ParamProp only)."""
+        return abs(v - a) < 1e-9
 
     @property
     def default_tol(self):
@@ -482,6 +504,10 @@ class Prop(object):
         if self.kind == "angle":
             return round(v, 2)
         return v
+
+    def to_dict(self):
+        """Extra data a preset needs to rebuild this property (none here)."""
+        return None
 
 
 PROPS = [
@@ -532,7 +558,309 @@ TEXT_OPS = [u"is", u"is not", u"contains", u"doesn't contain"]
 
 
 def ops_for(prop):
-    return NUM_OPS if prop.numeric else TEXT_OPS
+    return NUM_OPS if prop is not None and prop.numeric else TEXT_OPS
+
+
+# --------------------------------------------------------------------------
+# Any parameter
+# --------------------------------------------------------------------------
+_ST = DB.StorageType
+_ST_NONE = getattr(_ST, "None", None)
+_INVALID_BIP = getattr(DB.BuiltInParameter, "INVALID", None)
+
+
+def _spec_id(spec):
+    try:
+        return spec.TypeId if spec is not None else u""
+    except Exception:
+        return u""
+
+
+try:
+    _YESNO_ID = _spec_id(DB.SpecTypeId.Boolean.YesNo)
+except Exception:
+    _YESNO_ID = u"autodesk.spec:spec.bool"
+try:
+    _LENGTH_ID = _spec_id(DB.SpecTypeId.Length)
+except Exception:
+    _LENGTH_ID = u""
+
+
+def _classify(p):
+    """(kind, spec type id, yes/no) for a parameter, from one sample."""
+    st = p.StorageType
+    try:
+        spec = p.Definition.GetDataType()
+    except Exception:
+        spec = None
+    sid = _spec_id(spec)
+    if st == _ST.Integer:
+        if sid and sid.split(u"-")[0] == _YESNO_ID.split(u"-")[0]:
+            return "text", None, True
+        # Enum-like integers show a word ("Center"); plain counts show digits.
+        try:
+            if p.HasValue:
+                vs = p.AsValueString()
+                if vs and vs != str(p.AsInteger()):
+                    return "text", None, False
+        except Exception:
+            pass
+        return "number", None, False
+    if st == _ST.Double:
+        if sid and sid == _LENGTH_ID:
+            return "length", None, False
+        try:
+            if sid and DB.UnitUtils.IsMeasurableSpec(spec):
+                return "measure", sid, False
+        except Exception:
+            pass
+        return "number", None, False
+    return "text", None, False          # String, ElementId
+
+
+class ParamProp(Prop):
+    """A rule property backed by one instance or type parameter.
+
+    info (also what presets store):
+      acc   "bip" | "guid" | "name"   how to find the parameter
+      id    BuiltInParameter name, shared GUID or parameter name
+      name  parameter name shown to the user
+      type  True for a type parameter
+      kind  "text" | "length" | "measure" | "number"
+      spec  ForgeTypeId string for "measure"
+      yesno True for Yes/No integers (shown as text)
+    """
+
+    def __init__(self, info, doc, label=None):
+        self.info = info
+        self._doc = doc
+        self._fmt_cache = {}
+        self._spec = None
+        if info.get("spec"):
+            try:
+                self._spec = DB.ForgeTypeId(info["spec"])
+            except Exception:
+                self._spec = None
+        kind = info.get("kind", "text")
+        if kind == "measure" and self._spec is None:
+            kind = "number"
+        is_type = bool(info.get("type"))
+        key = u"p:{}:{}:{}".format(u"T" if is_type else u"I", info["acc"],
+                                   info["id"])
+        Prop.__init__(self, key,
+                      label or (info["name"] + (u" (type)" if is_type else u"")),
+                      kind, self._make_getter(),
+                      u"{} parameter \u00b7 {}".format(
+                          u"Type" if is_type else u"Instance",
+                          {"text": u"text", "length": u"length",
+                           "measure": u"value in project units",
+                           "number": u"number"}.get(kind, kind)))
+
+    # -- reading ---------------------------------------------------------------
+    def _make_getter(self):
+        info = self.info
+        acc, ident = info["acc"], info["id"]
+        if acc == "bip":
+            bip = getattr(DB.BuiltInParameter, ident, None)
+
+            def fetch(src):
+                return src.get_Parameter(bip) if bip is not None else None
+        elif acc == "guid":
+            guid = System.Guid(ident)
+
+            def fetch(src):
+                return src.get_Parameter(guid)
+        else:
+            def fetch(src):
+                return src.LookupParameter(ident)
+
+        convert = self._convert
+
+        def read(src):
+            p = fetch(src)
+            if p is None or not p.HasValue:
+                return None
+            return convert(p)
+
+        if info.get("type"):
+            key = info["acc"] + u":" + info["id"]
+
+            def get(el, el_type, ctx):
+                if el_type is None:
+                    return None
+                return ctx.cached((key, core.eid_int(el_type.Id)),
+                                  lambda: read(el_type))
+            return get
+
+        def get_inst(el, el_type, ctx):
+            return read(el)
+        return get_inst
+
+    def _convert(self, p):
+        st = p.StorageType
+        kind = self.info.get("kind", "text")
+        if kind in ("length", "measure"):
+            return p.AsDouble() if st == _ST.Double else None
+        if kind == "number":
+            if st == _ST.Double:
+                return p.AsDouble()
+            if st == _ST.Integer:
+                return float(p.AsInteger())
+            return None
+        # text
+        if st == _ST.String:
+            return p.AsString() or None
+        if st == _ST.Integer and self.info.get("yesno"):
+            return u"Yes" if p.AsInteger() else u"No"
+        return p.AsValueString() or None
+
+    # -- units -----------------------------------------------------------------
+    @property
+    def default_tol(self):
+        if self.kind == "length":
+            return DEFAULT_TOL
+        return None             # measure: same displayed value; number: exact
+
+    def parse(self, doc, text):
+        if self.kind == "measure":
+            text = clean_text(text)
+            if not text:
+                return None
+            ref = clr.Reference[System.Double]()
+            try:
+                if DB.UnitFormatUtils.TryParse((doc or self._doc).GetUnits(),
+                                               self._spec, text, ref):
+                    return ref.Value
+            except Exception:
+                pass
+            return None
+        if self.kind == "number":
+            try:
+                return float(clean_text(text))
+            except ValueError:
+                return None
+        return Prop.parse(self, doc, text)
+
+    def fmt(self, doc, v):
+        if self.kind == "measure":
+            s = self._fmt_cache.get(v)
+            if s is None:
+                try:
+                    s = DB.UnitFormatUtils.Format(
+                        (doc or self._doc).GetUnits(), self._spec, v, False)
+                except Exception:
+                    s = u"{:g}".format(v)
+                self._fmt_cache[v] = s
+            return s
+        if self.kind == "number":
+            return u"{:g}".format(v)
+        return Prop.fmt(self, doc, v)
+
+    def same(self, v, a):
+        if self.kind == "measure":
+            # What the user sees is what counts: 123.4 L/s shown as "123 L/s"
+            # equals a typed or picked "123".
+            return self.fmt(None, v) == self.fmt(None, a)
+        return abs(v - a) < 1e-9
+
+    def bucket(self, v):
+        if self.kind == "measure":
+            return self.fmt(None, v)
+        if self.kind == "number":
+            return round(v, 6)
+        return Prop.bucket(self, v)
+
+    def to_dict(self):
+        return dict(self.info)
+
+
+def param_prop_from_dict(info, doc):
+    try:
+        if info.get("acc") not in ("bip", "guid", "name") or not info.get("id"):
+            return None
+        return ParamProp(info, doc)
+    except Exception:
+        return None
+
+
+def _scan_params(src, is_type, found, seen_ids):
+    for p in src.Parameters:
+        try:
+            pid = core.eid_int(p.Id)
+            quick = (is_type, pid)
+            if pid != -1 and quick in seen_ids:
+                continue
+            st = p.StorageType
+            if _ST_NONE is not None and st == _ST_NONE:
+                continue
+            d = p.Definition
+            name = d.Name
+            if not name:
+                continue
+            bip = getattr(d, "BuiltInParameter", _INVALID_BIP)
+            if bip is not None and bip != _INVALID_BIP:
+                acc, ident = "bip", str(bip)
+            elif p.IsShared:
+                acc, ident = "guid", str(p.GUID)
+            else:
+                acc, ident = "name", name
+            if pid != -1:
+                seen_ids.add(quick)
+            fkey = (is_type, acc, ident)
+            if fkey in found:
+                continue
+            kind, spec, yesno = _classify(p)
+            found[fkey] = {"acc": acc, "id": ident, "name": name,
+                           "type": is_type, "kind": kind, "spec": spec,
+                           "yesno": yesno}
+        except Exception:
+            continue
+
+
+def discover_params(ds):
+    """OrderedDict label -> ParamProp for the parameters on the scoped
+    elements, sorted by label.
+
+    Only one element (and its type) per Category + Family is inspected:
+    types of one family share their parameter list, so this stays fast
+    even on a big scope.
+    """
+    ds.timer.restart()
+    found = OrderedDict()
+    seen_ids = set()
+    sampled = set()
+    for key, rows in ds.rows_by_key.items():
+        fam_key = key[:2]
+        if fam_key in sampled:
+            continue
+        sampled.add(fam_key)
+        el = ds.elements[rows[0]]
+        _scan_params(el, False, found, seen_ids)
+        t = ds.types[rows[0]]
+        if t is not None:
+            _scan_params(t, True, found, seen_ids)
+
+    # Two different parameters can share a name (built-in vs shared vs
+    # family): tell them apart in the label.
+    names = {}
+    for info in found.values():
+        base = info["name"] + (u" (type)" if info["type"] else u"")
+        names.setdefault(base, []).append(info)
+    tag = {"bip": u"built-in", "guid": u"shared", "name": u"family/project"}
+    props = []
+    for base, infos in names.items():
+        for info in infos:
+            label = base
+            if len(infos) > 1:
+                label = u"{} [{}]".format(base, tag[info["acc"]])
+            props.append(ParamProp(info, ds.doc, label))
+    props.sort(key=lambda p: p.label.lower())
+    out = OrderedDict()
+    for p in props:
+        out.setdefault(p.label, p)
+    ds.timer.lap(u"discover {} parameters on {} families".format(
+        len(out), len(sampled)))
+    return out
 
 
 # --------------------------------------------------------------------------
@@ -586,12 +914,16 @@ class Dataset(object):
     def __len__(self):
         return len(self.elements)
 
-    def values(self, prop_key):
-        """Value of a property for every row (read once, then cached)."""
+    def values(self, prop):
+        """Value of a property for every row (read once, then cached).
+        `prop` is a Prop (or the key of a built-in one)."""
+        if not isinstance(prop, Prop):
+            prop = PROP_BY_KEY[prop]
+        prop_key = prop.key
         vals = self._values.get(prop_key)
         if vals is None:
             self.timer.restart()
-            getter = PROP_BY_KEY[prop_key].getter
+            getter = prop.getter
             ctx = self.ctx
             vals = []
             for el, t in zip(self.elements, self.types):
@@ -630,7 +962,7 @@ class Dataset(object):
         mask = [True] * len(self.elements)
         missing = {}
         for ri, rule in enumerate(rules):
-            vals = self.values(rule.prop.key)
+            vals = self.values(rule.prop)
             test = rule.test
             miss = 0
             for i, v in enumerate(vals):
@@ -645,10 +977,12 @@ class Dataset(object):
                 missing[ri] = miss
         return mask, missing
 
-    def distinct(self, prop_key, rows):
-        """[(value, count)] for the given rows, sorted, None left out."""
-        prop = PROP_BY_KEY[prop_key]
-        vals = self.values(prop_key)
+    def distinct(self, prop, rows):
+        """[(value, count)] for the given rows, sorted, None left out.
+        Values that look the same to the user are merged."""
+        if not isinstance(prop, Prop):
+            prop = PROP_BY_KEY[prop]
+        vals = self.values(prop)
         counts = {}
         for i in rows:
             v = vals[i]
@@ -659,7 +993,10 @@ class Dataset(object):
                 counts[k][1] += 1
             else:
                 counts[k] = [v, 1]
-        return [tuple(counts[k]) for k in sorted(counts)]
+        if prop.numeric:
+            return sorted((tuple(c) for c in counts.values()),
+                          key=lambda c: c[0])
+        return [tuple(counts[k]) for k in sorted(counts, key=lambda k: k.lower())]
 
 
 # --------------------------------------------------------------------------
@@ -699,20 +1036,24 @@ class Rule(object):
                 return self._a_low in s
             return self._a_low not in s
         a = self.a
-        if op == u"=":
-            return self._diff(v, a) <= self.tol
-        if op == u"≠":
-            return self._diff(v, a) > self.tol
+        tol = self.tol
+        if op == u"=" or op == u"≠":
+            if tol is None:
+                same = self.prop.same(v, a)
+            else:
+                same = self._diff(v, a) <= tol
+            return same if op == u"=" else not same
+        tol = tol or 0.0
         if op == u"<":
-            return v < a - self.tol
+            return v < a - tol
         if op == u"≤":
-            return v <= a + self.tol
+            return v <= a + tol
         if op == u">":
-            return v > a + self.tol
+            return v > a + tol
         if op == u"≥":
-            return v >= a - self.tol
+            return v >= a - tol
         lo, hi = min(a, self.b), max(a, self.b)
-        return lo - self.tol <= v <= hi + self.tol
+        return lo - tol <= v <= hi + tol
 
     def describe(self, doc):
         p = self.prop
@@ -723,15 +1064,24 @@ class Rule(object):
                                                   p.fmt(doc, self.b))
         else:
             text = u"{} {} {}".format(p.label, self.op, p.fmt(doc, self.a))
+        if self.tol is None:
+            return text
         return text + u" (±{})".format(p.fmt(doc, self.tol))
 
     def to_dict(self):
-        return {"prop": self.prop.key, "op": self.op, "a": self.a,
-                "b": self.b, "tol": self.tol}
+        d = {"prop": self.prop.key, "op": self.op, "a": self.a,
+             "b": self.b, "tol": self.tol}
+        extra = self.prop.to_dict()
+        if extra:
+            d["param"] = extra
+        return d
 
     @staticmethod
-    def from_dict(d):
-        prop = PROP_BY_KEY.get(d.get("prop"))
+    def from_dict(d, doc=None):
+        if d.get("param"):
+            prop = param_prop_from_dict(d["param"], doc)
+        else:
+            prop = PROP_BY_KEY.get(d.get("prop"))
         if prop is None or d.get("op") not in ops_for(prop):
             return None
         return Rule(prop, d["op"], d.get("a"), d.get("b"), d.get("tol"))

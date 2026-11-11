@@ -9,6 +9,9 @@ nothing is selected. Tick types in the tree and add rules on:
     rotation in plan, mirrored
   - level and elevation: level, offset from level, middle / top / bottom
     elevation above the Project Base Point
+  - any parameter: pick "Parameter..." and choose any instance or type
+    parameter found on the elements (Mark, Comments, System Type, flow,
+    shared parameters...)
 Watch the live match count, then Select, Add to selection, Isolate or
 Report. Presets can be saved.
 

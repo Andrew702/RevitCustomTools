@@ -21,6 +21,7 @@ from System.Windows import (Thickness, Visibility, VerticalAlignment,
                             GridLength, GridUnitType, FontWeights)
 from System.Windows.Controls import (CheckBox, TreeViewItem, TextBlock,
                                      ComboBox, TextBox, Button, Grid,
+                                     DockPanel, Dock,
                                      ColumnDefinition, StackPanel,
                                      Orientation, TextChangedEventHandler)
 from System.Windows.Controls.Primitives import TextBoxBase
@@ -34,6 +35,7 @@ import advfilter_core as core
 
 XAML = op.join(op.dirname(__file__), "advfilter_window.xaml")
 MAX_VALUE_ITEMS = 300
+PARAM_ITEM = u"Parameter\u2026"          # last entry of the property list
 ERROR_BRUSH = SolidColorBrush(Color.FromRgb(0xC4, 0x2B, 0x1C))
 MUTED_BRUSH = SolidColorBrush(Color.FromRgb(0x73, 0x7C, 0x88))
 
@@ -120,6 +122,9 @@ class _Node(object):
 class _RuleRow(object):
     def __init__(self, win):
         self.win = win
+        self._param_prop = None         # ParamProp when PARAM_ITEM is chosen
+        self._params_version = None     # which discovery fills param_box
+        self._loading = False
         self.panel = StackPanel()
         self.panel.Margin = Thickness(0, 0, 0, 6)
 
@@ -137,6 +142,7 @@ class _RuleRow(object):
         self.prop_box = ComboBox()
         for p in core.PROPS:
             self.prop_box.Items.Add(p.label)
+        self.prop_box.Items.Add(PARAM_ITEM)
         self.prop_box.SelectedIndex = 0
         self.prop_box.ToolTip = core.PROPS[0].hint
 
@@ -186,10 +192,28 @@ class _RuleRow(object):
             Grid.SetColumn(ctrl, i)
             grid.Children.Add(ctrl)
 
+        # "Parameter: [name]" line, shown when PARAM_ITEM is picked.
+        self.param_line = DockPanel()
+        self.param_line.Margin = Thickness(0, 0, 0, 4)
+        self.param_line.Visibility = Visibility.Collapsed
+        plabel = TextBlock()
+        plabel.Text = u"Parameter:"
+        plabel.Margin = Thickness(0, 0, 6, 0)
+        plabel.VerticalAlignment = VerticalAlignment.Center
+        DockPanel.SetDock(plabel, Dock.Left)
+        self.param_box = ComboBox()
+        self.param_box.IsEditable = True
+        self.param_box.IsTextSearchEnabled = True   # type to jump to a name
+        self.param_box.ToolTip = (u"Any instance or type parameter found on "
+                                  u"the elements. Type to search.")
+        self.param_line.Children.Add(plabel)
+        self.param_line.Children.Add(self.param_box)
+
         self.error = TextBlock()
         self.error.Foreground = ERROR_BRUSH
         self.error.FontSize = 11
         self.error.Visibility = Visibility.Collapsed
+        self.panel.Children.Add(self.param_line)
         self.panel.Children.Add(grid)
         self.panel.Children.Add(self.error)
 
@@ -197,6 +221,10 @@ class _RuleRow(object):
         self.prop_box.SelectionChanged += self._on_prop
         self.op_box.SelectionChanged += self._on_op
         self.value_box.DropDownOpened += self._on_dropdown
+        self.param_box.DropDownOpened += lambda s, a: self._fill_params()
+        self.param_box.AddHandler(
+            TextBoxBase.TextChangedEvent,
+            TextChangedEventHandler(self._on_param_text))
         changed = TextChangedEventHandler(lambda s, a: win.schedule_refresh())
         self.value_box.AddHandler(TextBoxBase.TextChangedEvent, changed)
         self.value2_box.TextChanged += changed
@@ -205,7 +233,14 @@ class _RuleRow(object):
 
     # -- state ---------------------------------------------------------------
     @property
+    def is_param(self):
+        return self.prop_box.SelectedIndex == len(core.PROPS)
+
+    @property
     def prop(self):
+        """The rule's property, or None while no parameter is picked."""
+        if self.is_param:
+            return self._param_prop
         return core.PROPS[max(self.prop_box.SelectedIndex, 0)]
 
     @property
@@ -223,20 +258,72 @@ class _RuleRow(object):
 
     def _update_visibility(self):
         prop = self.prop
-        num = prop.numeric
+        num = prop is not None and prop.numeric
         self.between.Visibility = (Visibility.Visible
                                    if num and self.op == u"between"
                                    else Visibility.Collapsed)
         self.tol.Visibility = Visibility.Visible if num else Visibility.Collapsed
         if num:
-            self.tol_box.ToolTip = u"Tolerance. Empty = {}".format(
-                prop.fmt(self.win.doc, prop.default_tol))
+            if prop.default_tol is not None:
+                empty = prop.fmt(self.win.doc, prop.default_tol)
+            elif prop.kind == "measure":
+                empty = u"same value as displayed in the project units"
+            else:
+                empty = u"exact"
+            self.tol_box.ToolTip = u"Tolerance. Empty = {}".format(empty)
 
     def _on_prop(self, sender, args):
-        self.prop_box.ToolTip = self.prop.hint
+        if self.is_param:
+            self.param_line.Visibility = Visibility.Visible
+            if not self._loading:
+                self._fill_params()
+                self.param_box.Focus()
+        else:
+            self.param_line.Visibility = Visibility.Collapsed
+        prop = self.prop
+        self.prop_box.ToolTip = prop.hint if prop is not None else (
+            u"Pick a parameter on the line above")
         self._fill_ops()
-        self.value_box.Text = u""
-        self.value2_box.Text = u""
+        if not self._loading:
+            self.value_box.Text = u""
+            self.value2_box.Text = u""
+        self.win.schedule_refresh()
+
+    # -- any parameter --------------------------------------------------------
+    def _fill_params(self):
+        """Fill the parameter list (discovers parameters the first time)."""
+        params = self.win.param_props()
+        if self._params_version == self.win.params_version:
+            return
+        text = self.param_box.Text
+        self._loading = True
+        try:
+            self.param_box.Items.Clear()
+            for label in params:
+                self.param_box.Items.Add(label)
+            self.param_box.Text = text
+        finally:
+            self._loading = False
+        self._params_version = self.win.params_version
+
+    def _on_param_text(self, sender, args):
+        if self._loading:
+            return
+        text = self.param_box.Text.strip()
+        prop = self.win.param_by_label(text)
+        if prop is None and self._param_prop is not None and \
+                text == self._param_prop.label:
+            return                      # loaded from a preset, still valid
+        if prop is self._param_prop:
+            return
+        old_kind = self._param_prop.kind if self._param_prop else None
+        old_op = self.op
+        self._param_prop = prop
+        self.prop_box.ToolTip = prop.hint if prop is not None else None
+        self._fill_ops(old_op)
+        if prop is None or prop.kind != old_kind:
+            self.value_box.Text = u""
+            self.value2_box.Text = u""
         self.win.schedule_refresh()
 
     def _on_op(self, sender, args):
@@ -245,32 +332,47 @@ class _RuleRow(object):
 
     def _on_dropdown(self, sender, args):
         """List the existing values among the ticked types."""
+        prop = self.prop
+        if prop is None:
+            return
         text = self.value_box.Text
         self.win.Cursor = Cursors.Wait
         try:
-            values = self.win.ds.distinct(self.prop.key,
-                                          self.win.ticked_rows())
+            values = self.win.ds.distinct(prop, self.win.ticked_rows())
         finally:
             self.win.Cursor = None
         self.value_box.Items.Clear()
-        prop = self.prop
         for v, n in values[:MAX_VALUE_ITEMS]:
             self.value_box.Items.Add(u"{}  ({})".format(
                 prop.fmt(self.win.doc, v), n))
         if not values:
-            self.value_box.Items.Add(u"(no {} values here)".format(self.prop.label))
+            self.value_box.Items.Add(u"(no {} values here)".format(prop.label))
         self.value_box.Text = text
 
     def load(self, rule):
-        self.prop_box.SelectedIndex = core.PROPS.index(rule.prop)
+        prop = rule.prop
+        self._loading = True
+        try:
+            if isinstance(prop, core.ParamProp):
+                # Use the discovered property when there is one (same key),
+                # so its label matches the list.
+                found = self.win.param_by_key(prop.key)
+                self._param_prop = found or prop
+                self.prop_box.SelectedIndex = len(core.PROPS)
+                self.param_box.Text = self._param_prop.label
+                rule.prop = self._param_prop
+            else:
+                self.prop_box.SelectedIndex = core.PROPS.index(prop)
+        finally:
+            self._loading = False
         self._fill_ops(rule.op)
         doc = self.win.doc
-        prop = rule.prop
         if prop.numeric:
             self.value_box.Text = prop.fmt(doc, rule.a)
             if rule.b is not None:
                 self.value2_box.Text = prop.fmt(doc, rule.b)
-            if abs(rule.tol - prop.default_tol) > 1e-9:
+            if rule.tol is not None and (prop.default_tol is None or
+                                         abs(rule.tol - prop.default_tol) > 1e-9):
                 self.tol_box.Text = prop.fmt(doc, rule.tol)
         else:
             self.value_box.Text = rule.a or u""
@@ -279,6 +381,11 @@ class _RuleRow(object):
         """(Rule or None, error text or None). Empty value = no rule yet."""
         doc = self.win.doc
         prop, op = self.prop, self.op
+        if prop is None:
+            text = self.param_box.Text.strip()
+            if self.is_param and text:
+                return None, u"No parameter called \"{}\" here; pick one from the list.".format(text)
+            return None, None
         if not prop.numeric:
             a = core.clean_text(self.value_box.Text)
             if a.startswith(u"(no "):
@@ -287,7 +394,8 @@ class _RuleRow(object):
         raw = core.clean_text(self.value_box.Text)
         if not raw or raw.startswith(u"(no "):
             return None, None
-        what = u"an angle" if prop.kind == "angle" else u"a length"
+        what = {"angle": u"an angle", "length": u"a length",
+                "number": u"a number"}.get(prop.kind, u"a value")
         a = prop.parse(doc, raw)
         if a is None:
             return None, u"Can't read \"{}\" as {}.".format(raw, what)
@@ -336,6 +444,9 @@ class AdvFilterWindow(forms.WPFWindow):
         self._leaves = {}                # key -> leaf _Node
         self._roots = []
         self._busy = False
+        self._params = None              # label -> ParamProp, discovered lazily
+        self._params_by_key = {}
+        self.params_version = 0
         self._mask_key = None
         self._mask = []
         self._missing = {}
@@ -454,6 +565,7 @@ class AdvFilterWindow(forms.WPFWindow):
         finally:
             self.Cursor = None
         self._mask_key = None
+        self._params = None             # rediscover for the new scope
         self._build_tree(unticked)
         timer.lap(u"build tree ({} types)".format(len(self._leaves)))
         self._el("ScopeInfo").Text = u"{:,} elements".format(len(self.ds))
@@ -560,6 +672,27 @@ class AdvFilterWindow(forms.WPFWindow):
 
     def ticked_rows(self):
         return self.ds.rows_for(self.ticked_keys())
+
+    # -- any parameter ---------------------------------------------------------
+    def param_props(self):
+        """label -> ParamProp for this scope (discovered on first use)."""
+        if self._params is None:
+            self.Cursor = Cursors.Wait
+            try:
+                self._params = core.discover_params(self.ds)
+            finally:
+                self.Cursor = None
+            self._params_by_key = dict((p.key, p) for p in self._params.values())
+            self.params_version += 1
+        return self._params
+
+    def param_by_label(self, label):
+        if not label:
+            return None
+        return self.param_props().get(label)
+
+    def param_by_key(self, key):
+        return self._params_by_key.get(key) if self._params is not None else None
 
     # -- rules -----------------------------------------------------------------
     def add_rule(self, rule=None):
@@ -717,7 +850,7 @@ class AdvFilterWindow(forms.WPFWindow):
             self._sync(cnode)
         self._clear_rules()
         for d in data.get("rules") or []:
-            rule = core.Rule.from_dict(d)
+            rule = core.Rule.from_dict(d, self.doc)
             if rule is not None:
                 self.add_rule(rule)
         if not self._rows:
