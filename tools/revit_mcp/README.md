@@ -35,7 +35,15 @@ open document (doc, uidoc, uiapp)
 | `revit_get_elements` | `POST /elements` | Takes a list of integer ids. Returns every parameter and the location (point and rotation, or the curve's start and end) of each element. Doubles come back in internal units (decimal feet) plus the display string. |
 | `revit_exec` | `POST /exec` | Runs IronPython code inside a `TransactionGroup` that is **always rolled back**, so the model never changes. |
 | `revit_exec_commit` | `POST /exec` (`commit: true`) | Same as `revit_exec`, but keeps the changes if the code raises no error. The agent asks you before every use. |
-| `pyrevit_reload` | `POST /reload` | Reloads pyRevit so it picks up edited scripts, lib modules and new buttons. |
+| `pyrevit_reload` | none | **Disabled.** It returns guidance only. See "Never reload pyRevit" below. |
+
+### Never reload pyRevit while using the bridge
+
+pyRevit Routes creates its `ExternalEvent` handler once, inside the IronPython engine that is running at startup. A pyRevit Reload, whether from the ribbon or from the old `/reload` route, tears that engine down. The next bridge call then raises an unhandled .NET exception (`0xe0434352`) and **Revit crashes**. If Autodesk's crash reporter is broken, Windows shows *"The program can't start because CERDialog.exe is missing"*. The bridge has no `/reload` route for this reason.
+
+- Lib edits: run `import mod; reload(mod)` inside `revit_exec`.
+- `script.py` edits: re-read on every button click.
+- New buttons, palette edits, bridge edits, or after any pyRevit Reload: **restart Revit**.
 
 ### `revit_exec` details
 
@@ -54,7 +62,7 @@ open document (doc, uidoc, uiapp)
    pip install -r tools/revit_mcp/requirements.txt
    ```
 2. In Revit, open pyRevit **Settings → Routes** and turn on **Routes Server**. The default port is 48884.
-3. Add `bridge/ClaudeBridge.extension` as a pyRevit extension, then restart Revit or reload pyRevit.
+3. Add `bridge/ClaudeBridge.extension` as a pyRevit extension, then restart Revit. Don't use pyRevit Reload for this step (see above).
 4. The MCP config is already in the repo, in `customtools-kit/.mcp.json` (Claude Code) and `customtools-kit/mcp_config.json` (Antigravity). Both run `python tools/revit_mcp/server.py`.
 
 Optional environment variables:
@@ -67,23 +75,23 @@ Optional environment variables:
 ## Typical test loop
 
 1. Edit a tool, for example `CustomTools.tab/lib/mepalign_core.py`.
-2. Call `pyrevit_reload`. The connection drops briefly, so then call `revit_ping`.
-3. Select some elements in Revit and test the logic with `revit_exec`:
+2. Select some elements in Revit and test the logic with `revit_exec`. Reload the edited module inside the snippet:
    ```python
    import mepalign_core as core
+   reload(core)
    for eid in uidoc.Selection.GetElementIds():
        el = doc.GetElement(eid)
        print(core.eid_int(el.Id), core.category_name(el), core.type_label(el))
    result = len(list(uidoc.Selection.GetElementIds()))
    ```
-4. Read the output or traceback, fix the code, and repeat. The `test-in-revit` skill follows this loop.
+3. Read the output or traceback, fix the code, and repeat. The `test-in-revit` skill follows this loop.
 
 ## Limitations
 
 - **No interactive UI.** `PickObject`, WPF forms and dialogs would wait for someone to click in Revit. Test the logic in `lib/*_core.py` functions and click the button yourself for the UI part. This is why each `script.py` is kept thin.
 - **`script.get_output()` windows aren't captured.** Only `print()` and `result` come back.
 - **Only CustomTools libs are importable by default.** To test another extension, add its lib folder to `sys.path` at the start of the snippet.
-- **Palette changes need a Revit restart.** `pyrevit_reload` doesn't reload `lib/customtools_palette.py`.
+- **Palette, new-button and bridge changes need a Revit restart.**
 - **Snippets run on IronPython 2.7.** Don't use f-strings or other Python 3-only syntax.
 - **Each call times out after 120 s.**
 - **The bridge works on the active document only.**
@@ -94,5 +102,5 @@ Optional environment variables:
 |---|---|
 | `Cannot reach Revit bridge at ...` | Revit is closed, the Routes Server is off, ClaudeBridge isn't loaded, or the port is different. |
 | `HTTP 401 ... unauthorized` | The token doesn't match, or the MCP server is still running an old `server.py` that sent the token only as a header. Reconnect the MCP server (`/mcp`), and check `REVIT_BRIDGE_TOKEN` and the token file. |
-| Error right after `pyrevit_reload` | Normal. The Routes server restarts during the reload. Wait a moment and call `revit_ping`. |
-| `ImportError` for a lib in `revit_exec` | The module isn't in `lib/` or `CustomTools.tab/lib/`, or it was edited and pyRevit wasn't reloaded. |
+| Revit crashes with "CERDialog.exe is missing" | pyRevit was reloaded, and then the bridge was called. Restart Revit. To get proper crash reports back, repair Revit 2025 (Autodesk Access, or Apps & Features → Modify → Repair). |
+| `ImportError` or stale code for a lib in `revit_exec` | The module isn't in `lib/` or `CustomTools.tab/lib/`, or you didn't `reload(mod)` after editing it. |

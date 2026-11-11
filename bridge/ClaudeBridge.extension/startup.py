@@ -7,7 +7,6 @@ Endpoints (http://127.0.0.1:<routes port>/claude/...):
   GET  /claude/selection   - selected elements (id, category, type)
   POST /claude/elements    - {"ids": [..]} -> parameters + location
   POST /claude/exec        - {"code": "...", "commit": false}
-  POST /claude/reload      - reload pyRevit
 
 Security: every request must send header/field "token" matching the
 token written to %APPDATA%/pyRevit/claude_bridge_token at startup.
@@ -244,10 +243,6 @@ def exec_code(request, uiapp, uidoc, doc):
     }
 
 
-@api.route('/reload', methods=['POST'])
-def reload_pyrevit(request, uiapp):
-    # 'uiapp' in the signature makes pyRevit run this in Revit API context.
-    if not _authorized(request):
-        return _deny()
-    from pyrevit.loader import sessionmgr
-    return {'session_id': str(sessionmgr.reload_pyrevit())}
+# No /reload route on purpose: reloading pyRevit tears down the IronPython
+# engine that owns the Routes ExternalEvent handler, and the next request
+# crashes Revit (unhandled CLR exception -> CERDialog). Restart Revit instead.

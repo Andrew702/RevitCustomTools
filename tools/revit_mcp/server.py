@@ -102,9 +102,15 @@ def revit_exec_commit(code: str) -> str:
 
 @mcp.tool()
 def pyrevit_reload() -> str:
-    """Reload pyRevit so edited scripts/lib modules and new buttons are picked up.
-    The connection may drop during reload; call revit_ping afterwards."""
-    return _call("POST", "/reload", {})
+    """DISABLED. Reloading pyRevit while the Routes bridge is in use crashes Revit
+    (the old ExternalEvent handler is left stale). Returns guidance instead."""
+    return (
+        "pyrevit_reload is disabled: a pyRevit reload leaves the Routes bridge's "
+        "ExternalEvent handler stale and the next bridge call crashes Revit. "
+        "To pick up lib edits, use revit_exec with `import mod; reload(mod)`. "
+        "Script.py edits are re-read on every click. For new buttons, palette or "
+        "bridge changes, ask the user to restart Revit."
+    )
 
 
 if __name__ == "__main__":

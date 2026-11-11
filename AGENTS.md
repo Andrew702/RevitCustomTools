@@ -42,7 +42,10 @@ Requires Revit open, the pyRevit Routes Server turned on, and ClaudeBridge loade
 - `revit_ping` checks the connection. `revit_selection` and `revit_get_elements` read the model.
 - `revit_exec` runs code in Revit inside a TransactionGroup that is **always rolled back**. Use it freely to try API calls and test lib functions on the current selection.
 - `revit_exec_commit` keeps the changes. Only use it after the user explicitly asks.
-- `pyrevit_reload` picks up script and lib edits. Then run `revit_ping` again.
+- **Never reload pyRevit while using the bridge.** A pyRevit Reload, whether from the ribbon or anywhere else, leaves the Routes handler stale, and the next bridge call crashes Revit with "CERDialog.exe is missing". After a reload, restart Revit before calling the bridge. `pyrevit_reload` is disabled for this reason.
+  - Lib edits: run `import mepalign_core as core; reload(core)` inside `revit_exec`.
+  - `script.py` edits: picked up on the next click.
+  - New buttons, palette changes or bridge changes: restart Revit.
 
 ## Workflow skills
 - `new-pyrevit-tool`: scaffold a new button.

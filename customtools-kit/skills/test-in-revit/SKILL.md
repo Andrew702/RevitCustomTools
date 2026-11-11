@@ -10,13 +10,17 @@ description: Test a CustomTools tool or lib function against the live Revit mode
    - the pyRevit Settings → Routes Server is on;
    - `ClaudeBridge.extension` is loaded;
    - Revit has been restarted since the Routes Server was turned on.
-2. Run `pyrevit_reload` after editing files, then `revit_ping` again. A reload can drop the connection, and that is expected.
+2. **Don't reload pyRevit.** A pyRevit reload (`pyrevit_reload`, or Reload on the ribbon) crashes Revit on the next bridge call ("CERDialog.exe is missing").
+   - To pick up lib edits, call `reload(module)` inside `revit_exec` (see step 4).
+   - `script.py` edits are re-read on every click.
+   - New buttons, palette edits or bridge edits need a Revit restart. Ask the user to restart.
+   - If the user has reloaded pyRevit since Revit started, ask them to restart Revit before you use the bridge.
 3. Run `revit_selection` to see what the user has selected. If the test needs particular elements and nothing suitable is selected, ask the user to select some.
 4. **Exercise the logic with `revit_exec`.** It always rolls back.
    - Import the lib module and call its non-UI functions directly. For example:
      ```python
      import mepalign_core as core
-     reload(core)  # IronPython 2: pick up edits without a full reload
+     reload(core)  # IronPython 2: pick up edits; never reload pyRevit itself
      ids = list(uidoc.Selection.GetElementIds())
      els = [doc.GetElement(i) for i in ids]
      t = DB.Transaction(doc, "test"); t.Start()
@@ -25,7 +29,7 @@ description: Test a CustomTools tool or lib function against the live Revit mode
      ```
    - UI calls can't be driven over the bridge: `PickObject`, `forms.*` dialogs and `script.get_output()` windows. Test the core functions and pass the elements in.
    - Print the before and after values (locations, parameters) to prove the behaviour.
-5. If you get a traceback, fix the code and repeat from step 2.
+5. If you get a traceback, fix the code and repeat from step 4.
 6. Report what was tested, on which element IDs, and the results.
 7. Tell the user to do one final manual click-test of the actual button, for the UI flow.
 
