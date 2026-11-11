@@ -66,9 +66,16 @@ UPRIGHT_DEG = 89.5               # slope at or above this = Vertical
 NO_TYPE = u"(no type)"
 
 # Model categories that only add noise to a whole-view / whole-project scope.
+# Also the datum markers (base points, survey point, internal origin) and
+# other system elements a view collector returns but a user never picks:
+# nobody filters for them, and selecting them is a crash suspect.
 _SKIP_CATEGORIES = ("OST_Cameras", "OST_SketchLines", "OST_Elev",
                     "OST_Viewers", "OST_SectionBox", "OST_IOSModelGroups",
-                    "OST_RvtLinks")
+                    "OST_RvtLinks", "OST_ProjectBasePoint",
+                    "OST_SharedBasePoint", "OST_IOS_GeoSite",
+                    "OST_IOS_GeoLocations", "OST_InternalOrigin",
+                    "OST_IOS_InternalOrigin", "OST_IOSSketchGrid",
+                    "OST_AnalyticalNodes", "OST_SunStudy", "OST_Sun")
 
 
 # --------------------------------------------------------------------------
@@ -219,6 +226,49 @@ def elements_of(doc, ids):
         return list(col)
     finally:
         col.Dispose()          # don't leave it for the finalizer
+
+
+def selectable_ids(doc, view, ids):
+    """(ids safe to hand to Selection.SetElementIds, [(id, reason)] dropped).
+
+    Drops ids that no longer resolve, element types, elements with no
+    category, and view-specific elements that belong to another view.
+    """
+    keep = []
+    dropped = []
+    view_id = core.eid_int(view.Id) if view is not None else None
+    for eid in ids:
+        try:
+            el = doc.GetElement(eid)
+            if el is None or not el.IsValidObject:
+                dropped.append((eid, u"missing"))
+            elif isinstance(el, DB.ElementType):
+                dropped.append((eid, u"type"))
+            elif el.Category is None:
+                dropped.append((eid, u"no category"))
+            elif el.ViewSpecific and view_id is not None and \
+                    core.eid_int(el.OwnerViewId) != view_id:
+                dropped.append((eid, u"belongs to another view"))
+            else:
+                keep.append(eid)
+        except Exception as ex:
+            dropped.append((eid, u"error: {}".format(ex)))
+    return keep, dropped
+
+
+def category_breakdown(keys, ids, rows, samples=5):
+    """[(category, count, [sample id ints])], biggest first."""
+    out = {}
+    for i in rows:
+        cat = keys[i][0]
+        entry = out.get(cat)
+        if entry is None:
+            entry = out[cat] = [0, []]
+        entry[0] += 1
+        if len(entry[1]) < samples:
+            entry[1].append(core.eid_int(ids[i]))
+    return sorted(((c, v[0], v[1]) for c, v in out.items()),
+                  key=lambda t: -t[1])
 
 
 def collect(doc, uidoc, scope):

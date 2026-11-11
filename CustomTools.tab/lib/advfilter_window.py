@@ -502,6 +502,8 @@ class AdvFilterWindow(forms.WPFWindow):
         self.presets_path = presets_path
         self.action = None
         self.result_ids = []
+        self.result_cats = []
+        self.result_by_cat = {}
         self.result_rows = []
         self.rules = []
         self.ds = core.Dataset(doc, [], self.timer)
@@ -932,6 +934,13 @@ class AdvFilterWindow(forms.WPFWindow):
             return
         self.action = action
         self.result_ids = [self.ds.ids[i] for i in self.result_rows]
+        self.result_cats = core.category_breakdown(
+            self.ds.keys, self.ds.ids, self.result_rows)
+        # ids per category, for the Ctrl+Click step-by-step select
+        self.result_by_cat = {}
+        for i in self.result_rows:
+            self.result_by_cat.setdefault(self.ds.keys[i][0], []).append(
+                self.ds.ids[i])
         self._close(u"{} clicked".format(action.capitalize()))
 
     def _on_report(self, sender, args):

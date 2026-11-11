@@ -91,6 +91,19 @@ def _report_when_idle(marks):
     uiapp.Idling += holder[0]
 
 
+def _select_by_category(uidoc, timer, by_cat):
+    """Ctrl+Click only: select one category at a time, logging each one
+    BEFORE the call. If Revit crashes inside SetElementIds, the last log
+    line names the category that did it."""
+    for cat in sorted(by_cat, key=lambda c: len(by_cat[c])):
+        ids = by_cat[cat]
+        timer.write(u"  probe: selecting {} ({:,})...".format(cat, len(ids)))
+        timer.restart()
+        uidoc.Selection.SetElementIds(List[DB.ElementId](ids))
+        timer.lap(u"  probe: {} ok".format(cat))
+    uidoc.Selection.SetElementIds(List[DB.ElementId]())
+
+
 def _apply(doc, uidoc, action, ids):
     if action == "select":
         uidoc.Selection.SetElementIds(List[DB.ElementId](ids))
@@ -131,6 +144,24 @@ def run():
         timer.write(u"window closed, action: {}".format(win.action))
         if win.action:
             ids = win.result_ids
+            if not dry_run and win.action in ("select", "add"):
+                ids, dropped = core.selectable_ids(doc, doc.ActiveView, ids)
+                if dropped:
+                    timer.write(u"left out {:,} elements: {}".format(
+                        len(dropped), u", ".join(
+                            u"{} ({})".format(mcore.eid_int(e), why)
+                            for e, why in dropped[:10])))
+            for cat, n, sample in win.result_cats:
+                timer.write(u"  {:>6,}  {}   e.g. {}".format(
+                    n, cat, u", ".join(str(x) for x in sample)))
+            if debug and not dry_run and win.action in ("select", "add"):
+                keep = set(mcore.eid_int(e) for e in ids)
+                by_cat = {}
+                for cat, cat_ids in win.result_by_cat.items():
+                    kept = [e for e in cat_ids if mcore.eid_int(e) in keep]
+                    if kept:
+                        by_cat[cat] = kept
+                _select_by_category(uidoc, timer, by_cat)
             # Written before the call: if Revit hangs inside it, the log
             # ends here.
             timer.write(u"applying {} to {:,} elements...".format(
