@@ -7,6 +7,7 @@ Config (env vars, all optional):
 """
 import json
 import os
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -34,7 +35,7 @@ def _token():
         return ""
 
 
-def _call(method, path, payload=None):
+def _call(method, path, payload=None, timeout=TIMEOUT):
     # pyRevit Routes does not pass HTTP headers through to handlers, so the
     # token must travel in the query string (GET) or JSON body (POST).
     url = BASE + "/claude" + path + "?" + urllib.parse.urlencode({"token": _token()})
@@ -46,7 +47,7 @@ def _call(method, path, payload=None):
         headers["Content-Type"] = "application/json"
     req = urllib.request.Request(url, data=data, method=method, headers=headers)
     try:
-        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
             body = r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         body = e.read().decode("utf-8", "replace")
@@ -100,16 +101,48 @@ def revit_exec_commit(code: str) -> str:
     return _call("POST", "/exec", {"code": code, "commit": True})
 
 
+def _ping_json(timeout=TIMEOUT):
+    """Return the parsed /ping dict, or None if the bridge is unreachable/invalid."""
+    out = _call("GET", "/ping", timeout=timeout)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return None
+    return data if isinstance(data, dict) and "revit" in data else None
+
+
 @mcp.tool()
-def pyrevit_reload() -> str:
-    """DISABLED. Reloading pyRevit while the Routes bridge is in use crashes Revit
-    (the old ExternalEvent handler is left stale). Returns guidance instead."""
+def pyrevit_reload(wait_seconds: int = 90) -> str:
+    """Reload pyRevit (same as clicking pyRevit > Reload) so edited scripts, lib
+    modules and new buttons are picked up, then wait until the bridge is back.
+    Palette changes and bridge (ClaudeBridge) changes still need a Revit restart."""
+    before = _ping_json()
+    if before is None:
+        return "Bridge not reachable before reload: " + _call("GET", "/ping")
+    if not before.get("io_safe"):
+        return (
+            "Refusing to reload: the bridge reports io_safe=false, so it is running an "
+            "old ClaudeBridge without the reload fix. Restart Revit first."
+        )
+    if not before.get("session"):
+        return "Refusing to reload: the bridge reports no session id, so the reload can't be confirmed."
+    posted = _call("POST", "/reload", {})
+    if '"posted": true' not in posted:
+        return "Reload not started: " + posted
+    deadline = time.monotonic() + max(10, wait_seconds)
+    last = None
+    # Give Revit time to start the posted command before the first poll, and keep
+    # each poll short: a ping caught by the old server mid-reload may never answer.
+    time.sleep(4)
+    while time.monotonic() < deadline:
+        last = _ping_json(timeout=5)
+        if last and last.get("session") != before.get("session") and last.get("io_safe"):
+            return "pyRevit reloaded. New session {}.\n{}".format(
+                last.get("session"), json.dumps(last, indent=2))
+        time.sleep(2)
     return (
-        "pyrevit_reload is disabled: a pyRevit reload leaves the Routes bridge's "
-        "ExternalEvent handler stale and the next bridge call crashes Revit. "
-        "To pick up lib edits, use revit_exec with `import mod; reload(mod)`. "
-        "Script.py edits are re-read on every click. For new buttons, palette or "
-        "bridge changes, ask the user to restart Revit."
+        "Reload posted, but the bridge did not come back with a new session within "
+        "{}s. Last ping: {}".format(wait_seconds, json.dumps(last))
     )
 
 
