@@ -212,7 +212,9 @@ def elements_of(doc, ids):
     """Elements for ids already collected (fast: no view checks again)."""
     if ids is None or ids.Count == 0:
         return []
-    col = DB.FilteredElementCollector(doc, ids)
+    # Revit refuses to iterate a collector with no filter, even one built
+    # from ids. The ids are already non-type elements, so this keeps them all.
+    col = DB.FilteredElementCollector(doc, ids).WhereElementIsNotElementType()
     try:
         return list(col)
     finally:
