@@ -1,27 +1,27 @@
 # -*- coding: utf-8 -*-
 """Logic for the "Advanced Filter" (FilterByType) button: narrow the current
-selection by Family / Type, then (optionally) by size.
+selection by Family / Type and by conditions like view filter rules.
 
-1. Pick entries from one list, grouped by category: whole families
-   ("Family  (all types, N)") and/or single "Family : Type  (N)" entries.
-2. If the kept elements come in more than one size, pick the sizes to keep
-   (Cancel keeps every size).
-The selection is then set to what is left. Plain pyRevit dialogs only.
+1. Tick whole families ("Family  (all types, N)") and/or single
+   "Family : Type  (N)" entries (nothing ticked = every selected element).
+2. Add conditions "parameter / operator / value" (all or any must match).
+   They run natively (ElementParameterFilter), see advfilter_rules.py.
+3. Select: the selection is set to what is left, after the window is gone.
+   Shift+Click = dry run: report what would be selected, change nothing.
 """
 from __future__ import print_function
 
-from collections import OrderedDict
+from collections import Counter
 
-from pyrevit import revit, DB, forms
+from System.Collections.Generic import List
 
-ALL_GROUP = "<All categories>"
-FAMILY_GROUP = "<Families>"
-NO_SIZE = u"(no size)"
+from pyrevit import revit, DB, forms, script, EXEC_PARAMS
 
-_SIZE_BIP = getattr(DB.BuiltInParameter, "RBS_CALCULATED_SIZE", None)
-_DIM_NAMES = ((u"W", (u"Width", u"Duct Width")),
-              (u"H", (u"Height", u"Duct Height")),
-              (u"Ø", (u"Diameter", u"Nominal Diameter")))
+from mepalign_core import eid_int
+import advfilter_rules as rules_core
+from advfilter_dialog import AdvFilterDialog, Entry
+
+REPORT_LINK_MAX = 300
 
 
 def get_type_name(t):
@@ -61,173 +61,104 @@ def group_by_type(doc, ids):
 
 
 def build_choices(groups):
-    """(context for SelectFromList, {shown string: [(category, ids)]}).
+    """([Entry], {entry key: [ids]}).
 
-    Each category group lists its families first ("Family  (all types, N)",
-    only for families with more than one type) and then
-    "Family : Type  (N)". ALL_GROUP lists every type tagged "[Category] ...",
-    FAMILY_GROUP every family tagged the same way, so search works across
-    everything. Every shown string maps straight to its ids, so a picked
-    string never has to be parsed back.
+    Per category: whole families ("Family  (all types, N)", only for families
+    with more than one type) and single "Family : Type  (N)" entries. The key
+    is the text tagged with its category, so it is unique and the same entry
+    stays ticked whichever group the list shows.
     """
-    context = OrderedDict()
+    entries = []
     lookup = {}
-    all_items = []
-    family_items = []
-
-    def add(shown, cat, ids):
-        # The same text can appear under two categories: merge them, since
-        # picking it from the category list means that category.
-        lookup.setdefault(shown, []).append((cat, ids))
-
     for cat in sorted(groups):
-        fam_lines = []
-        type_lines = []
         for fam in sorted(groups[cat]):
             types = groups[cat][fam]
             if len(types) > 1:
                 fam_ids = [eid for label in types for eid in types[label]]
                 shown = u"{}  (all types, {})".format(fam, len(fam_ids))
-                tagged = u"[{}] {}".format(cat, shown)
-                fam_lines.append(shown)
-                family_items.append(tagged)
-                add(shown, cat, fam_ids)
-                lookup[tagged] = [(cat, fam_ids)]
+                key = u"[{}] {}".format(cat, shown)
+                entries.append(Entry(key, cat, shown, True))
+                lookup[key] = fam_ids
             for label in sorted(types):
                 ids = types[label]
                 shown = u"{}  ({})".format(label, len(ids))
-                tagged = u"[{}] {}".format(cat, shown)
-                type_lines.append(shown)
-                all_items.append(tagged)
-                add(shown, cat, ids)
-                lookup[tagged] = [(cat, ids)]
-        context[cat] = fam_lines + type_lines
-    context[ALL_GROUP] = all_items
-    if family_items:
-        context[FAMILY_GROUP] = family_items
-    return context, lookup
+                key = u"[{}] {}".format(cat, shown)
+                entries.append(Entry(key, cat, shown, False))
+                lookup[key] = ids
+    return entries, lookup
 
 
-def picked_ids(picked, lookup):
-    """ElementIds for the picked strings, without duplicates (the same
-    element can be reached from its family, its type and ALL_GROUP)."""
+def picked_ids(keys, lookup, all_ids):
+    """ElementIds for the ticked keys, without duplicates (an element can be
+    reached from its family and its type). Nothing ticked = all_ids."""
+    if not keys:
+        return list(all_ids)
     seen = set()
     result = []
-    for p in picked:
-        for _cat, ids in lookup.get(p, []):
-            for eid in ids:
-                key = eid.ToString()
-                if key not in seen:
-                    seen.add(key)
-                    result.append(eid)
+    for key in keys:
+        for eid in lookup.get(key, ()):
+            k = eid_int(eid)
+            if k not in seen:
+                seen.add(k)
+                result.append(eid)
     return result
 
 
-# --------------------------------------------------------------------------
-# Sizes
-# --------------------------------------------------------------------------
-def _length_param(src, names):
-    for name in names:
-        p = src.LookupParameter(name)
-        if p is not None and p.HasValue and \
-                p.StorageType == DB.StorageType.Double:
-            return p.AsDouble()
-    return None
-
-
-def _fmt_length(doc, feet):
-    try:
-        return DB.UnitFormatUtils.Format(doc.GetUnits(), DB.SpecTypeId.Length,
-                                         feet, False)
-    except Exception:
-        return u"{:g} mm".format(round(feet * 304.8, 1))
-
-
-def size_label(doc, el):
-    """Revit's Size text (ducts, pipes, fittings, conduit, trays...), else
-    the family's Width / Height / Diameter, else NO_SIZE."""
-    if _SIZE_BIP is not None:
-        p = el.get_Parameter(_SIZE_BIP)
-        if p is not None and p.HasValue:
-            s = p.AsString()
-            if s:
-                return s
-    el_type = doc.GetElement(el.GetTypeId())
-    parts = []
-    for tag, names in _DIM_NAMES:
-        v = _length_param(el, names)
-        if v is None and el_type is not None:
-            v = _length_param(el_type, names)
-        if v is not None:
-            parts.append(u"{} {}".format(tag, _fmt_length(doc, v)))
-    return u" × ".join(parts) if parts else NO_SIZE
-
-
-def group_by_size(doc, ids):
-    """OrderedDict {size label: [ids]}, sorted by label (NO_SIZE last)."""
-    sizes = {}
+def report(doc, ids, rules, mode, title):
+    output = script.get_output()
+    output.print_md(u"### {}".format(title))
+    if rules:
+        join = u" AND " if mode == rules_core.MODE_ALL else u" OR "
+        print(u"Conditions: " + join.join(r.describe() for r in rules))
+    counts = Counter()
     for eid in ids:
         el = doc.GetElement(eid)
-        if el is None:
-            continue
-        try:
-            label = size_label(doc, el)
-        except Exception:
-            label = NO_SIZE
-        sizes.setdefault(label, []).append(eid)
-    order = sorted((k for k in sizes if k != NO_SIZE), key=lambda k: k.lower())
-    if NO_SIZE in sizes:
-        order.append(NO_SIZE)
-    return OrderedDict((k, sizes[k]) for k in order)
-
-
-def pick_sizes(doc, ids):
-    """Ask which sizes to keep. Returns the ids to keep (all of them if
-    there is only one size, or if the user cancels / picks nothing)."""
-    sizes = group_by_size(doc, ids)
-    if len(sizes) < 2:
-        return ids
-    shown = OrderedDict(
-        (u"{}  ({})".format(label, len(sizes[label])), sizes[label])
-        for label in sizes)
-    picked = forms.SelectFromList.show(
-        list(shown.keys()),
-        title="Keep only these sizes (Cancel = keep all sizes)",
-        multiselect=True,
-        button_name="Select",
-    )
-    if not picked:
-        return ids
-    result = []
-    for p in picked:
-        result.extend(shown.get(p, []))
-    return result
+        counts[el.Category.Name if el is not None and el.Category else u"-"] += 1
+    for cat, n in counts.most_common():
+        print(u"  {:>6,}  {}".format(n, cat))
+    if ids and len(ids) <= REPORT_LINK_MAX:
+        print(output.linkify(ids, title=u"Select these {:,}".format(len(ids))))
 
 
 # --------------------------------------------------------------------------
 def run():
     doc = revit.doc
-    selection = revit.get_selection()
-    if not selection.element_ids:
+    uidoc = revit.uidoc
+    dry_run = bool(EXEC_PARAMS.config_mode)          # Shift+Click
+    current = list(uidoc.Selection.GetElementIds())
+    if not current:
         forms.alert("Select some elements first.", exitscript=True)
 
-    groups = group_by_type(doc, selection.element_ids)
-    if not groups:
-        forms.alert("Nothing in the selection has a family type.",
-                    exitscript=True)
+    entries, lookup = build_choices(group_by_type(doc, current))
+    params = rules_core.discover_params(doc, current)
 
-    context, lookup = build_choices(groups)
-    picked = forms.SelectFromList.show(
-        context,
-        title="Keep only these families / types",
-        multiselect=True,
-        group_selector_title="Category:",
-        default_group=ALL_GROUP,
-        button_name="Next",
-    )
-    if not picked:
-        forms.alert("Nothing picked, selection unchanged.", exitscript=True)
+    win = AdvFilterDialog(doc, current, entries, lookup, params, dry_run)
+    win.ShowDialog()
+    result = win.result
+    win.clear()
+    win = None                     # window gone before the selection changes
+    if result is None:
+        return
 
-    ids = picked_ids(picked, lookup)
-    ids = pick_sizes(doc, ids)
-    selection.set_to(ids)
+    ids = picked_ids(result["keys"], lookup, current)
+    rules = result["rules"]
+    mode = result["mode"]
+    if rules:
+        try:
+            ids = rules_core.apply_rules(doc, ids, rules, mode)
+        except Exception as ex:
+            forms.alert(u"Couldn't apply the conditions, selection "
+                        u"unchanged.\n\n{}".format(ex))
+            return
+
+    if dry_run:
+        report(doc, ids, rules, mode,
+               u"Dry run: would select {:,} of {:,} elements".format(
+                   len(ids), len(current)))
+        return
+    if not ids:
+        forms.alert(u"No element matches, selection unchanged.")
+        return
+    if set(eid_int(i) for i in ids) == set(eid_int(i) for i in current):
+        return                     # same selection: don't make Revit redraw
+    uidoc.Selection.SetElementIds(List[DB.ElementId](ids))

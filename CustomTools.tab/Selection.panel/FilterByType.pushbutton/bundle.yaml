@@ -2,11 +2,14 @@ title: |-
   Advanced
   Filter
 tooltip: >-
-  Narrow the current selection by family, type and size.
+  Narrow the current selection by family, type and conditions.
 
   Select elements, click the button, then tick whole families or single
-  Family : Type entries in the list (grouped by category, searchable).
-  If the kept elements have more than one size (e.g. 300x200, 100ø, or a
-  family's Width / Height / Diameter), a second list lets you keep only
-  some sizes; Cancel keeps them all.
+  Family : Type entries (grouped by category, searchable; nothing ticked
+  keeps every element). Add conditions like view filter rules, e.g.
+  Size equals 300x200, Offset is greater than 3000, Comments contains X;
+  all or any of them must match. Count shows how many match; Select
+  narrows the selection.
+
+  Shift+Click: dry run, reports what would be selected.
 author: Andrew Hany
