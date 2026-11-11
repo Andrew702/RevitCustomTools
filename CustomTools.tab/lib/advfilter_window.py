@@ -49,7 +49,7 @@ def print_report(ds, rows, heading, rules=None):
     output.print_md(u"### {}".format(heading))
     if rules:
         for r in rules:
-            print(u"Rule: {}".format(describe_rule(ds.doc, r)))
+            print(u"Rule: {}".format(r.describe(ds.doc)))
     if not groups:
         print(u"No matching elements.")
         return
@@ -63,16 +63,6 @@ def print_report(ds, rows, heading, rules=None):
     print(u"Total: {} elements".format(len(rows)))
 
 
-def describe_rule(doc, rule):
-    if rule.prop.kind == "text":
-        return u'{} {} "{}"'.format(rule.prop.label, rule.op, rule.a)
-    a = core.fmt_length(doc, rule.a)
-    if rule.op == u"between":
-        return u"{} between {} and {}".format(rule.prop.label, a,
-                                              core.fmt_length(doc, rule.b))
-    return u"{} {} {}".format(rule.prop.label, rule.op, a)
-
-
 # --------------------------------------------------------------------------
 # Tree node
 # --------------------------------------------------------------------------
@@ -84,6 +74,8 @@ class _Node(object):
         self.children = []
         self.total = 0
         self.search = label.lower()
+        self._shown = None              # last label text, to skip WPF updates
+        self._muted = False
         self.text = TextBlock()
         if bold:
             self.text.FontWeight = FontWeights.SemiBold
@@ -107,10 +99,19 @@ class _Node(object):
 
     def set_label(self, passing, rules_active):
         if rules_active:
-            self.text.Text = u"{}   ({} / {})".format(self.label, passing,
-                                                      self.total)
+            text = u"{}   ({} / {})".format(self.label, passing, self.total)
         else:
-            self.text.Text = u"{}   ({})".format(self.label, self.total)
+            text = u"{}   ({})".format(self.label, self.total)
+        if text != self._shown:
+            self.text.Text = text
+            self._shown = text
+        muted = rules_active and not passing
+        if muted != self._muted:
+            if muted:
+                self.text.Foreground = MUTED_BRUSH
+            else:
+                self.text.ClearValue(TextBlock.ForegroundProperty)
+            self._muted = muted
 
 
 # --------------------------------------------------------------------------
@@ -123,7 +124,7 @@ class _RuleRow(object):
         self.panel.Margin = Thickness(0, 0, 0, 6)
 
         grid = Grid()
-        for w in (110, 82, -1, 0, 0, 0):
+        for w in (130, 82, -1, 0, 0, 0):
             col = ColumnDefinition()
             if w > 0:
                 col.Width = GridLength(w)
@@ -169,8 +170,6 @@ class _RuleRow(object):
         pm.VerticalAlignment = VerticalAlignment.Center
         self.tol_box = TextBox()
         self.tol_box.Width = 52
-        self.tol_box.ToolTip = (u"Tolerance. Empty = {}"
-                                .format(core.fmt_length(win.doc, core.DEFAULT_TOL)))
         tol.Children.Add(pm)
         tol.Children.Add(self.tol_box)
         self.tol = tol
@@ -223,11 +222,15 @@ class _RuleRow(object):
         self._update_visibility()
 
     def _update_visibility(self):
-        is_len = self.prop.kind == "length"
+        prop = self.prop
+        num = prop.numeric
         self.between.Visibility = (Visibility.Visible
-                                   if is_len and self.op == u"between"
+                                   if num and self.op == u"between"
                                    else Visibility.Collapsed)
-        self.tol.Visibility = Visibility.Visible if is_len else Visibility.Collapsed
+        self.tol.Visibility = Visibility.Visible if num else Visibility.Collapsed
+        if num:
+            self.tol_box.ToolTip = u"Tolerance. Empty = {}".format(
+                prop.fmt(self.win.doc, prop.default_tol))
 
     def _on_prop(self, sender, args):
         self.prop_box.ToolTip = self.prop.hint
@@ -250,9 +253,10 @@ class _RuleRow(object):
         finally:
             self.win.Cursor = None
         self.value_box.Items.Clear()
+        prop = self.prop
         for v, n in values[:MAX_VALUE_ITEMS]:
-            shown = core.fmt_length(self.win.doc, v) if self.prop.kind == "length" else v
-            self.value_box.Items.Add(u"{}  ({})".format(shown, n))
+            self.value_box.Items.Add(u"{}  ({})".format(
+                prop.fmt(self.win.doc, v), n))
         if not values:
             self.value_box.Items.Add(u"(no {} values here)".format(self.prop.label))
         self.value_box.Text = text
@@ -261,12 +265,13 @@ class _RuleRow(object):
         self.prop_box.SelectedIndex = core.PROPS.index(rule.prop)
         self._fill_ops(rule.op)
         doc = self.win.doc
-        if rule.prop.kind == "length":
-            self.value_box.Text = core.fmt_length(doc, rule.a)
+        prop = rule.prop
+        if prop.numeric:
+            self.value_box.Text = prop.fmt(doc, rule.a)
             if rule.b is not None:
-                self.value2_box.Text = core.fmt_length(doc, rule.b)
-            if abs(rule.tol - core.DEFAULT_TOL) > 1e-9:
-                self.tol_box.Text = core.fmt_length(doc, rule.tol)
+                self.value2_box.Text = prop.fmt(doc, rule.b)
+            if abs(rule.tol - prop.default_tol) > 1e-9:
+                self.tol_box.Text = prop.fmt(doc, rule.tol)
         else:
             self.value_box.Text = rule.a or u""
 
@@ -274,7 +279,7 @@ class _RuleRow(object):
         """(Rule or None, error text or None). Empty value = no rule yet."""
         doc = self.win.doc
         prop, op = self.prop, self.op
-        if prop.kind == "text":
+        if not prop.numeric:
             a = core.clean_text(self.value_box.Text)
             if a.startswith(u"(no "):
                 return None, None
@@ -282,21 +287,22 @@ class _RuleRow(object):
         raw = core.clean_text(self.value_box.Text)
         if not raw or raw.startswith(u"(no "):
             return None, None
-        a = core.parse_length(doc, raw)
+        what = u"an angle" if prop.kind == "angle" else u"a length"
+        a = prop.parse(doc, raw)
         if a is None:
-            return None, u"Can't read \"{}\" as a length.".format(raw)
+            return None, u"Can't read \"{}\" as {}.".format(raw, what)
         b = None
         if op == u"between":
             raw2 = self.value2_box.Text.strip()
             if not raw2:
                 return None, None
-            b = core.parse_length(doc, raw2)
+            b = prop.parse(doc, raw2)
             if b is None:
-                return None, u"Can't read \"{}\" as a length.".format(raw2)
-        tol = core.DEFAULT_TOL
+                return None, u"Can't read \"{}\" as {}.".format(raw2, what)
+        tol = prop.default_tol
         raw_tol = self.tol_box.Text.strip()
         if raw_tol:
-            tol = core.parse_length(doc, raw_tol)
+            tol = prop.parse(doc, raw_tol)
             if tol is None or tol < 0:
                 return None, u"Can't read tolerance \"{}\".".format(raw_tol)
         return core.Rule(prop, op, a, b, tol), None
@@ -313,8 +319,10 @@ class _RuleRow(object):
 # Window
 # --------------------------------------------------------------------------
 class AdvFilterWindow(forms.WPFWindow):
-    def __init__(self, doc, uidoc, dry_run=False, presets_path=None):
+    def __init__(self, doc, uidoc, dry_run=False, presets_path=None,
+                 timer=None):
         forms.WPFWindow.__init__(self, XAML)
+        self.timer = timer or core.Timer(False)
         self.doc = doc
         self.uidoc = uidoc
         self.dry_run = dry_run
@@ -323,7 +331,7 @@ class AdvFilterWindow(forms.WPFWindow):
         self.result_ids = []
         self.result_rows = []
         self.rules = []
-        self.ds = core.Dataset(doc, [])
+        self.ds = core.Dataset(doc, [], self.timer)
         self._rows = []                  # _RuleRow
         self._leaves = {}                # key -> leaf _Node
         self._roots = []
@@ -341,6 +349,7 @@ class AdvFilterWindow(forms.WPFWindow):
         self._search_timer = DispatcherTimer()
         self._search_timer.Interval = TimeSpan.FromMilliseconds(250)
         self._search_timer.Tick += self._on_search_timer
+        self.Closed += self._on_closed
 
         self._build_scope_box()
         self._el("SearchBox").TextChanged += lambda s, a: self._restart(self._search_timer)
@@ -373,6 +382,10 @@ class AdvFilterWindow(forms.WPFWindow):
     def schedule_refresh(self):
         if not self._busy:
             self._restart(self._timer)
+
+    def _on_closed(self, sender, args):
+        self._timer.Stop()
+        self._search_timer.Stop()
 
     def _on_timer(self, sender, args):
         self._timer.Stop()
@@ -407,27 +420,42 @@ class AdvFilterWindow(forms.WPFWindow):
         self._scope_index = box.SelectedIndex
 
     def _load_scope(self, scope):
-        """Read the scope's elements and rebuild the tree. False = cancelled."""
-        try:
-            count = core.scope_count(self.doc, self.uidoc, scope)
-        except Exception as ex:
-            forms.alert(u"Can't search this scope:\n{}".format(ex))
-            return False
-        if count > core.LARGE_SCOPE and not forms.alert(
-                u"This scope has {:,} elements. Reading them can take a few "
-                u"seconds, and each new rule property adds a few more.\n\n"
-                u"Continue?".format(count), yes=True, no=True):
-            return False
+        """Read the scope's elements and rebuild the tree. False = cancelled.
+
+        Only the whole project is counted first (for the large-scope
+        warning): counting runs the collector, and a view collector is not
+        free, so the selection and view scopes are read just once.
+        """
+        timer = self.timer
+        if scope == core.SCOPE_PROJECT:
+            try:
+                count = core.scope_count(self.doc, self.uidoc, scope)
+            except Exception as ex:
+                forms.alert(u"Can't search this scope:\n{}".format(ex))
+                return False
+            if count > core.LARGE_SCOPE and not forms.alert(
+                    u"This scope has {:,} elements. Reading them can take a "
+                    u"few seconds, and each new rule property adds a few "
+                    u"more.\n\nContinue?".format(count), yes=True, no=True):
+                return False
         unticked = set(k for k, n in self._leaves.items()
                        if n.cb.IsChecked != True)
         self.Cursor = Cursors.Wait
         try:
-            self.ds = core.Dataset(self.doc,
-                                   core.collect(self.doc, self.uidoc, scope))
+            timer.restart()
+            try:
+                elements = core.collect(self.doc, self.uidoc, scope)
+            except Exception as ex:
+                forms.alert(u"Can't search this scope:\n{}".format(ex))
+                return False
+            timer.lap(u"collect {} ({} elements)".format(scope, len(elements)))
+            self.ds = core.Dataset(self.doc, elements, timer)
+            timer.lap(u"read category / family / type names")
         finally:
             self.Cursor = None
         self._mask_key = None
         self._build_tree(unticked)
+        timer.lap(u"build tree ({} types)".format(len(self._leaves)))
         self._el("ScopeInfo").Text = u"{:,} elements".format(len(self.ds))
         self.refresh()
         return True
@@ -531,8 +559,7 @@ class AdvFilterWindow(forms.WPFWindow):
         return set(k for k, n in self._leaves.items() if n.cb.IsChecked == True)
 
     def ticked_rows(self):
-        keys = self.ticked_keys()
-        return [i for i, k in enumerate(self.ds.keys) if k in keys]
+        return self.ds.rows_for(self.ticked_keys())
 
     # -- rules -----------------------------------------------------------------
     def add_rule(self, rule=None):
@@ -571,6 +598,7 @@ class AdvFilterWindow(forms.WPFWindow):
 
     # -- counting --------------------------------------------------------------
     def refresh(self):
+        self.timer.restart()
         self.rules, bad = self._read_rules()
         key = tuple(tuple(sorted(r.to_dict().items())) for r in self.rules)
         if key != self._mask_key:
@@ -583,29 +611,22 @@ class AdvFilterWindow(forms.WPFWindow):
         mask = self._mask
         rules_active = bool(self.rules)
 
-        passing = {}
-        for i, k in enumerate(self.ds.keys):
-            if mask[i]:
-                passing[k] = passing.get(k, 0) + 1
+        rows_by_key = self.ds.rows_by_key
         for cnode in self._roots:
             c_pass = 0
             for fnode in cnode.children:
                 f_pass = 0
                 for leaf in fnode.children:
-                    n = passing.get(leaf.key, 0)
+                    rows = rows_by_key.get(leaf.key, ())
+                    n = sum(1 for i in rows if mask[i]) if rules_active else len(rows)
                     leaf.set_label(n, rules_active)
-                    if rules_active and not n:
-                        leaf.text.Foreground = MUTED_BRUSH
-                    else:
-                        leaf.text.ClearValue(TextBlock.ForegroundProperty)
                     f_pass += n
                 fnode.set_label(f_pass, rules_active)
                 c_pass += f_pass
             cnode.set_label(c_pass, rules_active)
 
-        ticked = self.ticked_keys()
-        self.result_rows = [i for i, k in enumerate(self.ds.keys)
-                            if mask[i] and k in ticked]
+        self.result_rows = self.ds.rows_for(self.ticked_keys(),
+                                            mask if rules_active else None)
         status = u"Matching: {:,} of {:,}".format(len(self.result_rows),
                                                   len(self.ds))
         notes = []
@@ -621,19 +642,28 @@ class AdvFilterWindow(forms.WPFWindow):
             status_el.Text = status + u"  ({})".format(u"; ".join(notes))
         for name in ("SelectButton", "AddSelButton", "IsolateButton"):
             self._el(name).IsEnabled = bool(self.result_rows)
+        self.timer.lap(u"refresh ({} rules, {} matching)".format(
+            len(self.rules), len(self.result_rows)))
 
     # -- actions ---------------------------------------------------------------
     def _finish(self, action):
-        self.refresh()
+        # result_rows is already current unless an edit is still waiting
+        # for its debounce tick.
+        if self._timer.IsEnabled:
+            self._timer.Stop()
+            self.refresh()
         if not self.result_rows:
             forms.alert(u"Nothing matches.")
             return
         self.action = action
         self.result_ids = [self.ds.ids[i] for i in self.result_rows]
+        self._search_timer.Stop()
         self.Close()
 
     def _on_report(self, sender, args):
-        self.refresh()
+        if self._timer.IsEnabled:
+            self._timer.Stop()
+            self.refresh()
         print_report(self.ds, self.result_rows,
                      u"Advanced Filter: {:,} matching elements"
                      .format(len(self.result_rows)), self.rules)

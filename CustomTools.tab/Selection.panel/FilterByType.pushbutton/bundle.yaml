@@ -2,13 +2,16 @@ title: |-
   Advanced
   Filter
 tooltip: >-
-  Find elements by Category › Family › Type and by size.
+  Find elements by Category › Family › Type, size, orientation and
+  elevation.
 
   Searches the current selection, or the active view / whole project when
-  nothing is selected. Tick types in the tree, add rules such as
-  Width = 300 mm, Diameter between 50 and 100, or Length > 2000, and
-  watch the live match count. Then Select, Add to selection, Isolate or
-  Report. Ticks and rules can be saved as presets.
+  nothing is selected. Tick types in the tree and add rules such as
+  Width = 300 mm, Orientation is Vertical, Plan direction = 90°,
+  Level is "L02" or Elevation: bottom between 2700 and 3000. A live count
+  shows how many match. Then Select, Add to selection, Isolate or Report.
+  Ticks and rules can be saved as presets.
 
   Shift+Click: dry run (report only, nothing changes).
+  Ctrl+Click: print step timings.
 author: Andrew Hany
