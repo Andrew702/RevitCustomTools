@@ -26,6 +26,8 @@ import io
 import re
 import os.path as op
 import datetime
+import tempfile
+import time
 from collections import Counter
 
 import clr
@@ -112,6 +114,8 @@ MIN_ELEMENTS = 2         # skip empty and single-element selections
 MERGE_MAX_DIFF = 2       # a Ctrl/Shift-click edit of up to this many elements
                          # updates the entry you had selected instead of adding one
 SUMMARY_TOP = 3          # categories listed per entry before "+N more"
+SUMMARY_MAX = 5000       # bigger selections skip the per-category summary
+SLOW_LOG_SEC = 0.2       # log selection handling slower than this
 DEFAULT_MOVE_TO_TOP = False   # reselecting an entry moves it to the top (toggle in palette)
 
 # Find Text
@@ -207,6 +211,16 @@ def _count_categories(doc, ids):
         cat = el.Category
         counts[cat.Name if cat is not None else "Other"] += 1
     return counts, missing
+
+
+def _log_slow(text):
+    """Append to the same log the Advanced Filter writes, for diagnosis."""
+    try:
+        path = op.join(tempfile.gettempdir(), "advfilter_timing.log")
+        with io.open(path, "a", encoding="utf-8") as f:
+            f.write(u"{} {}\n".format(time.strftime("%H:%M:%S"), text))
+    except Exception:
+        pass
 
 
 def _summary_parts(counts):
@@ -619,6 +633,16 @@ class _Entry(object):
         ids = list(ids)
         if key is None:
             key = frozenset(_eid_int(i) for i in ids)
+        if len(ids) > SUMMARY_MAX:
+            # Looking up every element of a huge selection (Select All)
+            # would freeze Revit inside the selection event.
+            self.ids = ids
+            self.key = key
+            self.counts = None
+            self.summary = [u"large selection, not sorted by category"]
+            if touch or not hasattr(self, "time"):
+                self.touch()
+            return
         counts = None
         if (getattr(self, "counts", None) is not None and
                 len(key ^ self.key) <= MERGE_MAX_DIFF):
@@ -687,6 +711,17 @@ class _Session(object):
                 logger.debug("CustomTools palette theme update failed: {}".format(ex))
 
     def on_selection_changed(self, sender, args):
+        started = time.time()
+        try:
+            self._on_selection_changed(args)
+        finally:
+            took = time.time() - started
+            if took > SLOW_LOG_SEC:
+                n = len(self._last_seen[1]) if self._last_seen else 0
+                _log_slow(u"palette selection history: {:.2f} s for {:,} "
+                          u"selected".format(took, n))
+
+    def _on_selection_changed(self, args):
         try:
             doc = args.GetDocument()
             if doc is None:

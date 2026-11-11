@@ -17,7 +17,7 @@ clr.AddReference("PresentationFramework")
 clr.AddReference("PresentationCore")
 clr.AddReference("WindowsBase")
 
-from System import TimeSpan
+from System import TimeSpan, Object
 from System.Windows import (Thickness, Visibility, VerticalAlignment,
                             GridLength, GridUnitType, FontWeights)
 from System.Windows.Controls import (CheckBox, TreeViewItem, TextBlock,
@@ -36,6 +36,7 @@ import advfilter_core as core
 
 XAML = op.join(op.dirname(__file__), "advfilter_window.xaml")
 MAX_VALUE_ITEMS = 300
+AUTO_EXPAND_MAX = 200           # search: auto-expand when this few types match
 PARAM_ITEM = u"Parameter\u2026"          # last entry of the property list
 ERROR_BRUSH = SolidColorBrush(Color.FromRgb(0xC4, 0x2B, 0x1C))
 MUTED_BRUSH = SolidColorBrush(Color.FromRgb(0x73, 0x7C, 0x88))
@@ -61,8 +62,11 @@ def print_report(ds, rows, heading, rules=None):
         if cat != cat_now:
             output.print_md(u"**{}**".format(cat))
             cat_now = cat
-        print(u"    {} : {}  ({})  {}".format(
-            fam, typ, len(ids), output.linkify(ids, title=u"select")))
+        if len(ids) <= core.MAX_LINK_IDS:
+            link = output.linkify(ids, title=u"select")
+        else:
+            link = u"(too many to link; use Select)"
+        print(u"    {} : {}  ({})  {}".format(fam, typ, len(ids), link))
     print(u"Total: {} elements".format(len(rows)))
 
 
@@ -70,6 +74,14 @@ def print_report(ds, rows, heading, rules=None):
 # Tree node
 # --------------------------------------------------------------------------
 class _Node(object):
+    """One tree entry (category, family or type).
+
+    The tick state lives here (`state`: True / False / None = partly), and so
+    does the search visibility. The WPF row is only created when the parent
+    is expanded: a big project can have thousands of types, and building a
+    checkbox row for each up front is slow and heavy.
+    """
+
     def __init__(self, label, parent=None, key=None, bold=False):
         self.label = label
         self.parent = parent
@@ -77,20 +89,19 @@ class _Node(object):
         self.children = []
         self.total = 0
         self.search = label.lower()
-        self._shown = None              # last label text, to skip WPF updates
+        self.bold = bold
+        self.state = True
+        self.visible = True
+        self.built = False              # children's rows created
+        self.item = None                # WPF row, once created
+        self.cb = None
+        self.text = None
+        self._want_text = label
+        self._want_muted = False
+        self._shown = None              # text / colour currently in WPF
         self._muted = False
-        self.text = TextBlock()
-        if bold:
-            self.text.FontWeight = FontWeights.SemiBold
-        self.cb = CheckBox()
-        self.cb.IsChecked = True
-        self.cb.Content = self.text
-        self.cb.VerticalContentAlignment = VerticalAlignment.Center
-        self.item = TreeViewItem()
-        self.item.Header = self.cb
         if parent is not None:
             parent.children.append(self)
-            parent.item.Items.Add(self.item)
 
     def leaves(self):
         if self.key is not None:
@@ -100,21 +111,73 @@ class _Node(object):
             for leaf in c.leaves():
                 yield leaf
 
+    def descendants(self):
+        for c in self.children:
+            yield c
+            for d in c.descendants():
+                yield d
+
+    def set_state(self, state):
+        self.state = state
+        if self.cb is not None:
+            self.cb.IsChecked = state
+
+    def set_visible(self, visible):
+        self.visible = visible
+        if self.item is not None:
+            self.item.Visibility = (Visibility.Visible if visible
+                                    else Visibility.Collapsed)
+
     def set_label(self, passing, rules_active):
         if rules_active:
-            text = u"{}   ({} / {})".format(self.label, passing, self.total)
+            self._want_text = u"{}   ({} / {})".format(self.label, passing,
+                                                       self.total)
         else:
-            text = u"{}   ({})".format(self.label, self.total)
-        if text != self._shown:
-            self.text.Text = text
-            self._shown = text
-        muted = rules_active and not passing
-        if muted != self._muted:
-            if muted:
+            self._want_text = u"{}   ({})".format(self.label, self.total)
+        self._want_muted = rules_active and not passing
+        if self.text is not None:
+            self._push_label()
+
+    def _push_label(self):
+        if self._want_text != self._shown:
+            self.text.Text = self._want_text
+            self._shown = self._want_text
+        if self._want_muted != self._muted:
+            if self._want_muted:
                 self.text.Foreground = MUTED_BRUSH
             else:
                 self.text.ClearValue(TextBlock.ForegroundProperty)
-            self._muted = muted
+            self._muted = self._want_muted
+
+    def make_row(self, win):
+        """The WPF row for this node (created once)."""
+        if self.item is not None:
+            return self.item
+        self.text = TextBlock()
+        if self.bold:
+            self.text.FontWeight = FontWeights.SemiBold
+        self.cb = CheckBox()
+        self.cb.IsChecked = self.state
+        self.cb.Content = self.text
+        self.cb.VerticalContentAlignment = VerticalAlignment.Center
+        self.cb.Click += win._node_click(self)
+        self.item = TreeViewItem()
+        self.item.Header = self.cb
+        self.item.Visibility = (Visibility.Visible if self.visible
+                                else Visibility.Collapsed)
+        if self.key is None and self.children:
+            self.item.Items.Add(u"\u2026")    # placeholder: shows the arrow
+            self.item.Expanded += win._node_expanded(self)
+        self._push_label()
+        return self.item
+
+    def build_children(self, win):
+        if self.built or self.item is None:
+            return
+        self.built = True
+        self.item.Items.Clear()
+        for c in self.children:
+            self.item.Items.Add(c.make_row(win))
 
 
 # --------------------------------------------------------------------------
@@ -479,7 +542,8 @@ class AdvFilterWindow(forms.WPFWindow):
         self._el("CloseButton").Click += lambda s, a: self._close(u"Close clicked")
 
         self.add_rule()
-        self._load_scope(self._scopes[self._el("ScopeBox").SelectedIndex])
+        if not self._load_scope(self._scopes[self._el("ScopeBox").SelectedIndex]):
+            self._el("ScopeInfo").Text = u"Not loaded: pick another scope"
 
     # -- helpers ---------------------------------------------------------------
     def _el(self, name):
@@ -503,6 +567,7 @@ class AdvFilterWindow(forms.WPFWindow):
     def _close(self, label):
         """Hide first so the window disappears at once, then close."""
         self.mark(label)
+        self.timer.write(label)
         self._timer.Stop()
         self._search_timer.Stop()
         self.Hide()
@@ -574,41 +639,51 @@ class AdvFilterWindow(forms.WPFWindow):
     def _load_scope(self, scope):
         """Read the scope's elements and rebuild the tree. False = cancelled.
 
-        Only the whole project is counted first (for the large-scope
-        warning): counting runs the collector, and a view collector is not
-        free, so the selection and view scopes are read just once.
+        The ids are collected first (one collector pass, no Element objects),
+        so a big scope is caught before anything heavy happens. Every step is
+        written to the log as it finishes, so a hang shows where it stopped.
         """
         timer = self.timer
-        if scope == core.SCOPE_PROJECT:
-            try:
-                count = core.scope_count(self.doc, self.uidoc, scope)
-            except Exception as ex:
-                forms.alert(u"Can't search this scope:\n{}".format(ex))
-                return False
-            if count > core.LARGE_SCOPE and not forms.alert(
-                    u"This scope has {:,} elements. Reading them can take a "
-                    u"few seconds, and each new rule property adds a few "
-                    u"more.\n\nContinue?".format(count), yes=True, no=True):
-                return False
-        unticked = set(k for k, n in self._leaves.items()
-                       if n.cb.IsChecked != True)
+        timer.write(u"load scope: {}".format(scope))
         self.Cursor = Cursors.Wait
         try:
             timer.restart()
             try:
-                elements = core.collect(self.doc, self.uidoc, scope)
+                ids = core.scope_ids(self.doc, self.uidoc, scope)
             except Exception as ex:
+                timer.write(u"scope failed: {}".format(ex))
                 forms.alert(u"Can't search this scope:\n{}".format(ex))
                 return False
-            timer.lap(u"collect {} ({} elements)".format(scope, len(elements)))
+            count = ids.Count
+            timer.lap(u"collect {} ids: {:,}".format(scope, count))
+        finally:
+            self.Cursor = None
+        if count > core.LARGE_SCOPE:
+            msg = (u"This scope has {:,} elements.\n\nReading them can take "
+                   u"a while, and every rule property adds more. ".format(count))
+            if count > core.HUGE_SCOPE:
+                msg += (u"At this size Revit may stop responding for minutes. "
+                        u"Select fewer elements, or use a view with less in "
+                        u"it, if you can. ")
+            if not forms.alert(msg + u"\n\nContinue?", yes=True, no=True):
+                timer.write(u"cancelled by user ({:,} elements)".format(count))
+                return False
+        unticked = set(k for k, n in self._leaves.items() if n.state != True)
+        self.Cursor = Cursors.Wait
+        try:
+            timer.restart()
+            elements = core.elements_of(self.doc, ids)
+            timer.lap(u"get {:,} elements".format(len(elements)))
             self.ds = core.Dataset(self.doc, elements, timer)
-            timer.lap(u"read category / family / type names")
+            elements = None
+            timer.lap(u"read category / family / type names ({:,} types)"
+                      .format(len(self.ds.rows_by_key)))
         finally:
             self.Cursor = None
         self._mask_key = None
         self._params = None             # rediscover for the new scope
         self._build_tree(unticked)
-        timer.lap(u"build tree ({} types)".format(len(self._leaves)))
+        timer.lap(u"build tree ({:,} types)".format(len(self._leaves)))
         self._el("ScopeInfo").Text = u"{:,} elements".format(len(self.ds))
         self.refresh()
         return True
@@ -620,10 +695,8 @@ class AdvFilterWindow(forms.WPFWindow):
         self._leaves = {}
         self._roots = []
         data = self.ds.tree()
-        expand = len(data) <= 3
         for cat in sorted(data):
             cnode = _Node(cat, bold=True)
-            cnode.item.IsExpanded = expand
             for fam in sorted(data[cat]):
                 fnode = _Node(fam, parent=cnode)
                 for typ in sorted(data[cat][fam]):
@@ -632,28 +705,35 @@ class AdvFilterWindow(forms.WPFWindow):
                     leaf.total = data[cat][fam][typ]
                     leaf.search = u" ".join(key).lower()
                     if unticked and key in unticked:
-                        leaf.cb.IsChecked = False
+                        leaf.state = False
                     self._leaves[key] = leaf
                     fnode.total += leaf.total
-                for leaf in fnode.children:
-                    leaf.cb.Click += self._node_click(leaf)
-                fnode.cb.Click += self._node_click(fnode)
                 self._sync(fnode)
                 cnode.total += fnode.total
-            cnode.cb.Click += self._node_click(cnode)
             self._sync(cnode)
-            tree.Items.Add(cnode.item)
             self._roots.append(cnode)
+        # Only the category rows exist now; the rest appear on expand.
+        for cnode in self._roots:
+            tree.Items.Add(cnode.make_row(self))
+        if len(self._roots) <= 3:
+            for cnode in self._roots:
+                cnode.item.IsExpanded = True
         self._apply_search()
+
+    def _node_expanded(self, node):
+        def handler(sender, args):
+            # Expanded bubbles up from child rows: only react to our own.
+            if not Object.ReferenceEquals(args.OriginalSource, node.item):
+                return
+            node.build_children(self)
+        return handler
 
     def _node_click(self, node):
         def handler(sender, args):
             state = node.cb.IsChecked == True
-            for leaf in node.leaves():
-                leaf.cb.IsChecked = state
-            for child in node.children:
-                if child.key is None:
-                    child.cb.IsChecked = state
+            node.state = state
+            for d in node.descendants():
+                d.set_state(state)
             parent = node.parent
             while parent is not None:
                 self._sync(parent)
@@ -663,24 +743,24 @@ class AdvFilterWindow(forms.WPFWindow):
 
     @staticmethod
     def _sync(node):
-        states = set(c.cb.IsChecked for c in node.children)
-        if len(states) == 1:
-            node.cb.IsChecked = states.pop()
-        else:
-            node.cb.IsChecked = None
+        states = set(c.state for c in node.children)
+        node.set_state(states.pop() if len(states) == 1 else None)
 
     def _shown_leaves(self):
         for leaf in self._leaves.values():
-            if leaf.item.Visibility == Visibility.Visible:
+            if leaf.visible and leaf.parent.visible:
                 yield leaf
 
-    def _check_shown(self, state):
-        for leaf in self._shown_leaves():
-            leaf.cb.IsChecked = state
+    def _sync_all(self):
         for cnode in self._roots:
             for fnode in cnode.children:
                 self._sync(fnode)
             self._sync(cnode)
+
+    def _check_shown(self, state):
+        for leaf in self._shown_leaves():
+            leaf.set_state(state)
+        self._sync_all()
         self.refresh()
 
     def _on_search_timer(self, sender, args):
@@ -689,27 +769,38 @@ class AdvFilterWindow(forms.WPFWindow):
 
     def _apply_search(self):
         words = self._el("SearchBox").Text.lower().split()
+        shown_leaves = 0
         for cnode in self._roots:
             cat_shown = False
             for fnode in cnode.children:
                 fam_shown = False
                 for leaf in fnode.children:
                     shown = all(w in leaf.search for w in words)
-                    leaf.item.Visibility = (Visibility.Visible if shown
-                                            else Visibility.Collapsed)
+                    leaf.visible = shown
                     fam_shown = fam_shown or shown
-                fnode.item.Visibility = (Visibility.Visible if fam_shown
-                                         else Visibility.Collapsed)
-                if words:
-                    fnode.item.IsExpanded = fam_shown
+                    shown_leaves += shown
+                fnode.visible = fam_shown
                 cat_shown = cat_shown or fam_shown
-            cnode.item.Visibility = (Visibility.Visible if cat_shown
-                                     else Visibility.Collapsed)
+            cnode.visible = cat_shown
+        # Push to the rows that exist. Auto-expand the hits only when there
+        # are few of them, so a one-letter search doesn't build every row.
+        expand = bool(words) and shown_leaves <= AUTO_EXPAND_MAX
+        for cnode in self._roots:
+            cnode.set_visible(cnode.visible)
             if words:
-                cnode.item.IsExpanded = cat_shown
+                cnode.item.IsExpanded = expand and cnode.visible
+            for fnode in cnode.children:
+                if fnode.item is None:
+                    continue
+                fnode.set_visible(fnode.visible)
+                if words:
+                    fnode.item.IsExpanded = expand and fnode.visible
+                for leaf in fnode.children:
+                    if leaf.item is not None:
+                        leaf.set_visible(leaf.visible)
 
     def ticked_keys(self):
-        return set(k for k, n in self._leaves.items() if n.cb.IsChecked == True)
+        return set(k for k, n in self._leaves.items() if n.state == True)
 
     def ticked_rows(self):
         return self.ds.rows_for(self.ticked_keys())
@@ -816,8 +907,8 @@ class AdvFilterWindow(forms.WPFWindow):
             status_el.Text = status + u"  ({})".format(u"; ".join(notes))
         for name in ("SelectButton", "AddSelButton", "IsolateButton"):
             self._el(name).IsEnabled = bool(self.result_rows)
-        self.timer.lap(u"refresh ({} rules, {} matching)".format(
-            len(self.rules), len(self.result_rows)))
+        self.timer.lap(u"refresh ({} rules, {:,} matching)".format(
+            len(self.rules), len(self.result_rows)), min_sec=0.1)
 
     # -- actions ---------------------------------------------------------------
     def _finish(self, action):
@@ -828,6 +919,16 @@ class AdvFilterWindow(forms.WPFWindow):
             self.refresh()
         if not self.result_rows:
             forms.alert(u"Nothing matches.")
+            return
+        n = len(self.result_rows)
+        if action in ("select", "add") and not self.dry_run and \
+                n > core.LARGE_SELECT and not forms.alert(
+                    u"Select {:,} elements?\n\nWith this many selected, Revit "
+                    u"can stop responding for a long time while it highlights "
+                    u"them and rebuilds the Properties palette. Isolate or "
+                    u"Report are much lighter.\n\nSelect anyway?".format(n),
+                    yes=True, no=True):
+            self.timer.write(u"select of {:,} cancelled by user".format(n))
             return
         self.action = action
         self.result_ids = [self.ds.ids[i] for i in self.result_rows]
@@ -883,11 +984,8 @@ class AdvFilterWindow(forms.WPFWindow):
         types = data.get("types")
         keys = None if types is None else set(tuple(t) for t in types)
         for k, leaf in self._leaves.items():
-            leaf.cb.IsChecked = keys is None or k in keys
-        for cnode in self._roots:
-            for fnode in cnode.children:
-                self._sync(fnode)
-            self._sync(cnode)
+            leaf.set_state(keys is None or k in keys)
+        self._sync_all()
         self._clear_rules()
         for d in data.get("rules") or []:
             rule = core.Rule.from_dict(d, self.doc)

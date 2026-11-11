@@ -55,6 +55,10 @@ SCOPE_VIEW = "view"
 SCOPE_PROJECT = "project"
 
 LARGE_SCOPE = 30000              # ask before reading more elements than this
+HUGE_SCOPE = 150000              # ... and warn harder above this
+LARGE_SELECT = 20000             # ask before selecting more than this
+MAX_LINK_IDS = 300               # report: no clickable link above this
+PROGRESS_EVERY = 20000           # log progress inside long loops
 DEFAULT_TOL = core.TOL           # 0.5 mm, for lengths
 DEFAULT_ANGLE_TOL = 1.0          # degrees, for angles
 FLAT_DEG = 0.5                   # slope at or below this = Horizontal
@@ -70,23 +74,83 @@ _SKIP_CATEGORIES = ("OST_Cameras", "OST_SketchLines", "OST_Elev",
 # --------------------------------------------------------------------------
 # Timings (Ctrl+Click = pyRevit debug mode)
 # --------------------------------------------------------------------------
-class Timer(object):
-    """Collects (label, seconds) laps. Does nothing when disabled."""
+LOG_NAME = "advfilter_timing.log"
+LOG_MAX_BYTES = 512 * 1024
 
-    def __init__(self, enabled=False):
+
+def log_path():
+    try:
+        import tempfile
+        return os.path.join(tempfile.gettempdir(), LOG_NAME)
+    except Exception:
+        return None
+
+
+def _memory_mb():
+    """Revit's private memory in MB (managed heap size if that fails)."""
+    try:
+        from System.Diagnostics import Process
+        return Process.GetCurrentProcess().PrivateMemorySize64 / 1048576.0
+    except Exception:
+        try:
+            return System.GC.GetTotalMemory(False) / 1048576.0
+        except Exception:
+            return -1.0
+
+
+class Timer(object):
+    """Collects (label, seconds) laps.
+
+    With `path`, every lap is also appended to that log file straight away
+    (opened, written, closed), so if Revit hangs or crashes the file still
+    shows the last step that finished. `enabled` (Ctrl+Click) keeps the
+    laps for printing and logs every lap; without it, only laps slower
+    than their `min_sec` reach the file.
+    """
+
+    def __init__(self, enabled=False, path=None):
         self.enabled = enabled
+        self.path = path
         self.laps = []
         self._t = time.time()
+        self._t0 = self._t
 
     def restart(self):
         self._t = time.time()
 
-    def lap(self, label):
-        if not self.enabled:
+    def write(self, text):
+        if not self.path:
             return
+        try:
+            with io.open(self.path, "a", encoding="utf-8") as f:
+                f.write(u"{} {:>8.3f}s {:>7.0f}MB  {}\n".format(
+                    time.strftime("%H:%M:%S"), time.time() - self._t0,
+                    _memory_mb(), text))
+        except Exception:
+            pass
+
+    def start(self, header):
+        """New run: rotate a big log, then write a header line."""
+        if self.path:
+            try:
+                if os.path.isfile(self.path) and \
+                        os.path.getsize(self.path) > LOG_MAX_BYTES:
+                    old = self.path + ".old"
+                    if os.path.isfile(old):
+                        os.remove(old)
+                    os.rename(self.path, old)
+            except Exception:
+                pass
+        self.write(u"=== {} {}".format(time.strftime("%Y-%m-%d"), header))
+
+    def lap(self, label, min_sec=0.0):
         now = time.time()
-        self.laps.append((label, now - self._t))
+        sec = now - self._t
         self._t = now
+        if self.enabled:
+            self.laps.append((label, sec))
+        if self.enabled or sec >= min_sec:
+            self.write(u"{:>8.3f} s  {}".format(sec, label))
 
     def lines(self):
         return [u"{:>8.3f} s  {}".format(sec, label) for label, sec in self.laps]
@@ -128,24 +192,35 @@ def scope_collector(doc, uidoc, scope):
             .WherePasses(_model_category_filter(doc)))
 
 
-def scope_count(doc, uidoc, scope):
+def scope_ids(doc, uidoc, scope):
+    """ElementIds of the scope (one collector pass, no Element objects yet),
+    so the size is known before anything heavy happens."""
     col = scope_collector(doc, uidoc, scope)
     if col is None:
-        return 0
+        return List[DB.ElementId]()
     try:
-        return col.GetElementCount()
+        return col.ToElementIds()
     finally:
         col.Dispose()
 
 
-def collect(doc, uidoc, scope):
-    col = scope_collector(doc, uidoc, scope)
-    if col is None:
+def scope_count(doc, uidoc, scope):
+    return scope_ids(doc, uidoc, scope).Count
+
+
+def elements_of(doc, ids):
+    """Elements for ids already collected (fast: no view checks again)."""
+    if ids is None or ids.Count == 0:
         return []
+    col = DB.FilteredElementCollector(doc, ids)
     try:
         return list(col)
     finally:
         col.Dispose()          # don't leave it for the finalizer
+
+
+def collect(doc, uidoc, scope):
+    return elements_of(doc, scope_ids(doc, uidoc, scope))
 
 
 # --------------------------------------------------------------------------
@@ -867,7 +942,7 @@ def discover_params(ds):
     for p in props:
         out.setdefault(p.label, p)
     ds.timer.lap(u"discover {} parameters on {} families".format(
-        len(out), len(sampled)))
+        len(out), len(sampled)), min_sec=0.2)
     return out
 
 
@@ -889,24 +964,35 @@ class Dataset(object):
         self._values = {}           # prop key -> list of values per row
         type_cache = {}             # type id int -> (family, type, ElementType)
         cat_names = {}              # category id int -> name
-        for el in elements:
-            cat = el.Category
-            if cat is None:
+        skipped = 0
+        for n, el in enumerate(elements):
+            if n and n % PROGRESS_EVERY == 0:
+                self.timer.lap(u"  ...names read for {:,} of {:,} elements"
+                               .format(n, len(elements)))
+            try:
+                cat = el.Category
+                if cat is None:
+                    continue
+                ckey = core.eid_int(cat.Id)
+                cname = cat_names.get(ckey)
+                if cname is None:
+                    cname = cat_names[ckey] = cat.Name
+                tid = el.GetTypeId()
+                tkey = core.eid_int(tid)
+                info = type_cache.get(tkey)
+                if info is None:
+                    t = doc.GetElement(tid) if tkey > 0 else None
+                    if t is None:
+                        info = (NO_TYPE, NO_TYPE, None)
+                    else:
+                        try:
+                            info = (get_family_name(t), get_type_name(t), t)
+                        except Exception:
+                            info = (NO_TYPE, NO_TYPE, None)
+                    type_cache[tkey] = info
+            except Exception:
+                skipped += 1        # odd internal element: leave it out
                 continue
-            ckey = core.eid_int(cat.Id)
-            cname = cat_names.get(ckey)
-            if cname is None:
-                cname = cat_names[ckey] = cat.Name
-            tid = el.GetTypeId()
-            tkey = core.eid_int(tid)
-            info = type_cache.get(tkey)
-            if info is None:
-                t = doc.GetElement(tid) if tkey > 0 else None
-                if t is None:
-                    info = (NO_TYPE, NO_TYPE, None)
-                else:
-                    info = (get_family_name(t), get_type_name(t), t)
-                type_cache[tkey] = info
             key = (cname, info[0], info[1])
             row = len(self.elements)
             self.elements.append(el)
@@ -918,6 +1004,9 @@ class Dataset(object):
                 self.rows_by_key[key] = [row]
             else:
                 rows.append(row)
+        if skipped:
+            self.timer.write(u"skipped {:,} elements that couldn't be read"
+                             .format(skipped))
 
     def __len__(self):
         return len(self.elements)
@@ -946,14 +1035,19 @@ class Dataset(object):
             getter = prop.getter
             ctx = self.ctx
             vals = []
+            total = len(self.elements)
             for el, t in zip(self.elements, self.types):
+                if vals and len(vals) % PROGRESS_EVERY == 0:
+                    self.timer.lap(u"  ...'{}' read for {:,} of {:,}".format(
+                        prop_key, len(vals), total))
                 try:
                     vals.append(getter(el, t, ctx))
                 except Exception:
                     vals.append(None)
             self._values[prop_key] = vals
-            self.timer.lap(u"read '{}' for {} elements".format(prop_key,
-                                                               len(vals)))
+            self.timer.lap(u"read '{}' for {:,} elements".format(prop_key,
+                                                                len(vals)),
+                           min_sec=0.2)
         return vals
 
     def tree(self):

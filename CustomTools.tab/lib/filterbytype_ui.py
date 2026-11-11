@@ -8,6 +8,10 @@ the user chose: Select, Add to selection or Isolate.
 Shift+Click = dry run: the window works as usual, but instead of changing the
 selection or the view it reports what would have been selected.
 
+Every run writes its steps to %TEMP%\\advfilter_timing.log as they happen
+(only slow ones on a normal click), so after a hang or crash the last line
+shows where it stopped.
+
 Ctrl+Click = timing run (pyRevit debug mode): prints how long each step took,
 then, once Revit is idle again, shows (and appends to
 %TEMP%\\advfilter_timing.log) the time between each step of closing: button
@@ -18,8 +22,6 @@ is time spent outside the tool (pyRevit cleanup, Revit redraw).
 from __future__ import print_function
 
 import io
-import os
-import tempfile
 import time
 
 from System import EventHandler
@@ -57,7 +59,7 @@ def _timing_lines(marks):
 
 def _log(lines):
     try:
-        path = os.path.join(tempfile.gettempdir(), "advfilter_timing.log")
+        path = core.log_path()
         with io.open(path, "a", encoding="utf-8") as f:
             f.write(u"--- {}\n".format(time.strftime("%Y-%m-%d %H:%M:%S")))
             for line in lines:
@@ -113,17 +115,27 @@ def run():
     uidoc = revit.uidoc
     dry_run = bool(EXEC_PARAMS.config_mode)     # Shift+Click
     debug = bool(getattr(EXEC_PARAMS, "debug_mode", False))     # Ctrl+Click
-    timer = core.Timer(debug)
+    timer = core.Timer(debug, core.log_path())
+    timer.start(u"Advanced Filter{}{}: {:,} selected, view type {}".format(
+        u" (debug)" if debug else u"", u" (dry run)" if dry_run else u"",
+        uidoc.Selection.GetElementIds().Count, doc.ActiveView.ViewType))
     marks = [(u"button pressed", time.time())]
 
     win = AdvFilterWindow(doc, uidoc, dry_run=dry_run,
                           presets_path=_presets_path(), timer=timer)
     marks.append((u"window ready", time.time()))
+    timer.write(u"window ready")
     try:
         win.ShowDialog()
         marks.append((u"ShowDialog returned", time.time()))
+        timer.write(u"window closed, action: {}".format(win.action))
         if win.action:
             ids = win.result_ids
+            # Written before the call: if Revit hangs inside it, the log
+            # ends here.
+            timer.write(u"applying {} to {:,} elements...".format(
+                win.action, len(ids)))
+            timer.restart()
             if dry_run:
                 print_report(win.ds, win.result_rows,
                              u"Dry run: would {} {:,} elements"
@@ -133,9 +145,11 @@ def run():
                 _apply(doc, uidoc, win.action, ids)
             marks.append((u"{} {:,} elements done".format(win.action, len(ids)),
                           time.time()))
+            timer.lap(u"{} {:,} elements done".format(win.action, len(ids)))
     finally:
         win.release()
         marks.append((u"memory released", time.time()))
+        timer.write(u"script end")
         if debug:
             marks.extend(win.marks)
             output = script.get_output()
