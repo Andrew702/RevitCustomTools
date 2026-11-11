@@ -1,10 +1,14 @@
 title: |-
+  Advanced
   Filter
-  By Type
 tooltip: >-
-  Narrow the current selection to the Family : Type entries you pick.
+  Find elements by Category › Family › Type and by size.
 
-  Select elements, click the button, then tick one or more types in the list
-  (grouped by category, searchable). Only elements of the ticked types stay
-  selected.
+  Searches the current selection, or the active view / whole project when
+  nothing is selected. Tick types in the tree, add rules such as
+  Width = 300 mm, Diameter between 50 and 100, or Length > 2000, and
+  watch the live match count. Then Select, Add to selection, Isolate or
+  Report. Ticks and rules can be saved as presets.
+
+  Shift+Click: dry run (report only, nothing changes).
 author: Andrew Hany

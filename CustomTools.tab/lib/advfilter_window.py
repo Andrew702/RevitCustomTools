@@ -1,0 +1,695 @@
+# -*- coding: utf-8 -*-
+"""Advanced Filter window: a Category > Family > Type tree on the left,
+size / length rules on the right, and a live "Matching: X of Y" count.
+
+The window never changes the model. When it closes, `action` is
+"select", "add" or "isolate" (or None for Close) and `result_ids` holds the
+matching ElementIds; filterbytype_ui.run() applies them.
+"""
+from __future__ import print_function
+
+import os.path as op
+from collections import OrderedDict
+
+import clr
+clr.AddReference("PresentationFramework")
+clr.AddReference("PresentationCore")
+clr.AddReference("WindowsBase")
+
+from System import TimeSpan
+from System.Windows import (Thickness, Visibility, VerticalAlignment,
+                            GridLength, GridUnitType, FontWeights)
+from System.Windows.Controls import (CheckBox, TreeViewItem, TextBlock,
+                                     ComboBox, TextBox, Button, Grid,
+                                     ColumnDefinition, StackPanel,
+                                     Orientation, TextChangedEventHandler)
+from System.Windows.Controls.Primitives import TextBoxBase
+from System.Windows.Input import Cursors
+from System.Windows.Media import SolidColorBrush, Color
+from System.Windows.Threading import DispatcherTimer
+
+from pyrevit import forms, script
+
+import advfilter_core as core
+
+XAML = op.join(op.dirname(__file__), "advfilter_window.xaml")
+MAX_VALUE_ITEMS = 300
+ERROR_BRUSH = SolidColorBrush(Color.FromRgb(0xC4, 0x2B, 0x1C))
+MUTED_BRUSH = SolidColorBrush(Color.FromRgb(0x73, 0x7C, 0x88))
+
+
+# --------------------------------------------------------------------------
+# Report (also used by run() for Shift+Click dry runs)
+# --------------------------------------------------------------------------
+def print_report(ds, rows, heading, rules=None):
+    output = script.get_output()
+    groups = OrderedDict()
+    for i in sorted(rows, key=lambda r: ds.keys[r]):
+        groups.setdefault(ds.keys[i], []).append(ds.ids[i])
+    output.print_md(u"### {}".format(heading))
+    if rules:
+        for r in rules:
+            print(u"Rule: {}".format(describe_rule(ds.doc, r)))
+    if not groups:
+        print(u"No matching elements.")
+        return
+    cat_now = None
+    for (cat, fam, typ), ids in groups.items():
+        if cat != cat_now:
+            output.print_md(u"**{}**".format(cat))
+            cat_now = cat
+        print(u"    {} : {}  ({})  {}".format(
+            fam, typ, len(ids), output.linkify(ids, title=u"select")))
+    print(u"Total: {} elements".format(len(rows)))
+
+
+def describe_rule(doc, rule):
+    if rule.prop.kind == "text":
+        return u'{} {} "{}"'.format(rule.prop.label, rule.op, rule.a)
+    a = core.fmt_length(doc, rule.a)
+    if rule.op == u"between":
+        return u"{} between {} and {}".format(rule.prop.label, a,
+                                              core.fmt_length(doc, rule.b))
+    return u"{} {} {}".format(rule.prop.label, rule.op, a)
+
+
+# --------------------------------------------------------------------------
+# Tree node
+# --------------------------------------------------------------------------
+class _Node(object):
+    def __init__(self, label, parent=None, key=None, bold=False):
+        self.label = label
+        self.parent = parent
+        self.key = key                  # (cat, fam, typ) on leaves
+        self.children = []
+        self.total = 0
+        self.search = label.lower()
+        self.text = TextBlock()
+        if bold:
+            self.text.FontWeight = FontWeights.SemiBold
+        self.cb = CheckBox()
+        self.cb.IsChecked = True
+        self.cb.Content = self.text
+        self.cb.VerticalContentAlignment = VerticalAlignment.Center
+        self.item = TreeViewItem()
+        self.item.Header = self.cb
+        if parent is not None:
+            parent.children.append(self)
+            parent.item.Items.Add(self.item)
+
+    def leaves(self):
+        if self.key is not None:
+            yield self
+            return
+        for c in self.children:
+            for leaf in c.leaves():
+                yield leaf
+
+    def set_label(self, passing, rules_active):
+        if rules_active:
+            self.text.Text = u"{}   ({} / {})".format(self.label, passing,
+                                                      self.total)
+        else:
+            self.text.Text = u"{}   ({})".format(self.label, self.total)
+
+
+# --------------------------------------------------------------------------
+# Rule row
+# --------------------------------------------------------------------------
+class _RuleRow(object):
+    def __init__(self, win):
+        self.win = win
+        self.panel = StackPanel()
+        self.panel.Margin = Thickness(0, 0, 0, 6)
+
+        grid = Grid()
+        for w in (110, 82, -1, 0, 0, 0):
+            col = ColumnDefinition()
+            if w > 0:
+                col.Width = GridLength(w)
+            elif w < 0:
+                col.Width = GridLength(1, GridUnitType.Star)
+            else:
+                col.Width = GridLength.Auto
+            grid.ColumnDefinitions.Add(col)
+
+        self.prop_box = ComboBox()
+        for p in core.PROPS:
+            self.prop_box.Items.Add(p.label)
+        self.prop_box.SelectedIndex = 0
+        self.prop_box.ToolTip = core.PROPS[0].hint
+
+        self.op_box = ComboBox()
+        self.op_box.Margin = Thickness(4, 0, 0, 0)
+
+        self.value_box = ComboBox()
+        self.value_box.IsEditable = True
+        # Otherwise typing "30" auto-completes to the first "300 mm  (42)".
+        self.value_box.IsTextSearchEnabled = False
+        self.value_box.Margin = Thickness(4, 0, 0, 0)
+        self.value_box.ToolTip = u"Type a value or open the list to pick an existing one"
+
+        between = StackPanel()
+        between.Orientation = Orientation.Horizontal
+        and_text = TextBlock()
+        and_text.Text = u"and"
+        and_text.Margin = Thickness(6, 0, 4, 0)
+        and_text.VerticalAlignment = VerticalAlignment.Center
+        self.value2_box = TextBox()
+        self.value2_box.Width = 70
+        between.Children.Add(and_text)
+        between.Children.Add(self.value2_box)
+        self.between = between
+
+        tol = StackPanel()
+        tol.Orientation = Orientation.Horizontal
+        pm = TextBlock()
+        pm.Text = u"±"
+        pm.Margin = Thickness(8, 0, 3, 0)
+        pm.VerticalAlignment = VerticalAlignment.Center
+        self.tol_box = TextBox()
+        self.tol_box.Width = 52
+        self.tol_box.ToolTip = (u"Tolerance. Empty = {}"
+                                .format(core.fmt_length(win.doc, core.DEFAULT_TOL)))
+        tol.Children.Add(pm)
+        tol.Children.Add(self.tol_box)
+        self.tol = tol
+
+        remove = Button()
+        remove.Content = u"✕"
+        remove.MinWidth = 0
+        remove.Padding = Thickness(6, 1, 6, 1)
+        remove.Margin = Thickness(6, 0, 0, 0)
+        remove.ToolTip = u"Remove this rule"
+
+        for i, ctrl in enumerate((self.prop_box, self.op_box, self.value_box,
+                                  between, tol, remove)):
+            Grid.SetColumn(ctrl, i)
+            grid.Children.Add(ctrl)
+
+        self.error = TextBlock()
+        self.error.Foreground = ERROR_BRUSH
+        self.error.FontSize = 11
+        self.error.Visibility = Visibility.Collapsed
+        self.panel.Children.Add(grid)
+        self.panel.Children.Add(self.error)
+
+        self._fill_ops()
+        self.prop_box.SelectionChanged += self._on_prop
+        self.op_box.SelectionChanged += self._on_op
+        self.value_box.DropDownOpened += self._on_dropdown
+        changed = TextChangedEventHandler(lambda s, a: win.schedule_refresh())
+        self.value_box.AddHandler(TextBoxBase.TextChangedEvent, changed)
+        self.value2_box.TextChanged += changed
+        self.tol_box.TextChanged += changed
+        remove.Click += lambda s, a: win.remove_rule(self)
+
+    # -- state ---------------------------------------------------------------
+    @property
+    def prop(self):
+        return core.PROPS[max(self.prop_box.SelectedIndex, 0)]
+
+    @property
+    def op(self):
+        ops = core.ops_for(self.prop)
+        return ops[max(self.op_box.SelectedIndex, 0)]
+
+    def _fill_ops(self, op=None):
+        self.op_box.Items.Clear()
+        ops = core.ops_for(self.prop)
+        for o in ops:
+            self.op_box.Items.Add(o)
+        self.op_box.SelectedIndex = ops.index(op) if op in ops else 0
+        self._update_visibility()
+
+    def _update_visibility(self):
+        is_len = self.prop.kind == "length"
+        self.between.Visibility = (Visibility.Visible
+                                   if is_len and self.op == u"between"
+                                   else Visibility.Collapsed)
+        self.tol.Visibility = Visibility.Visible if is_len else Visibility.Collapsed
+
+    def _on_prop(self, sender, args):
+        self.prop_box.ToolTip = self.prop.hint
+        self._fill_ops()
+        self.value_box.Text = u""
+        self.value2_box.Text = u""
+        self.win.schedule_refresh()
+
+    def _on_op(self, sender, args):
+        self._update_visibility()
+        self.win.schedule_refresh()
+
+    def _on_dropdown(self, sender, args):
+        """List the existing values among the ticked types."""
+        text = self.value_box.Text
+        self.win.Cursor = Cursors.Wait
+        try:
+            values = self.win.ds.distinct(self.prop.key,
+                                          self.win.ticked_rows())
+        finally:
+            self.win.Cursor = None
+        self.value_box.Items.Clear()
+        for v, n in values[:MAX_VALUE_ITEMS]:
+            shown = core.fmt_length(self.win.doc, v) if self.prop.kind == "length" else v
+            self.value_box.Items.Add(u"{}  ({})".format(shown, n))
+        if not values:
+            self.value_box.Items.Add(u"(no {} values here)".format(self.prop.label))
+        self.value_box.Text = text
+
+    def load(self, rule):
+        self.prop_box.SelectedIndex = core.PROPS.index(rule.prop)
+        self._fill_ops(rule.op)
+        doc = self.win.doc
+        if rule.prop.kind == "length":
+            self.value_box.Text = core.fmt_length(doc, rule.a)
+            if rule.b is not None:
+                self.value2_box.Text = core.fmt_length(doc, rule.b)
+            if abs(rule.tol - core.DEFAULT_TOL) > 1e-9:
+                self.tol_box.Text = core.fmt_length(doc, rule.tol)
+        else:
+            self.value_box.Text = rule.a or u""
+
+    def read(self):
+        """(Rule or None, error text or None). Empty value = no rule yet."""
+        doc = self.win.doc
+        prop, op = self.prop, self.op
+        if prop.kind == "text":
+            a = core.clean_text(self.value_box.Text)
+            if a.startswith(u"(no "):
+                return None, None
+            return (core.Rule(prop, op, a) if a else None), None
+        raw = core.clean_text(self.value_box.Text)
+        if not raw or raw.startswith(u"(no "):
+            return None, None
+        a = core.parse_length(doc, raw)
+        if a is None:
+            return None, u"Can't read \"{}\" as a length.".format(raw)
+        b = None
+        if op == u"between":
+            raw2 = self.value2_box.Text.strip()
+            if not raw2:
+                return None, None
+            b = core.parse_length(doc, raw2)
+            if b is None:
+                return None, u"Can't read \"{}\" as a length.".format(raw2)
+        tol = core.DEFAULT_TOL
+        raw_tol = self.tol_box.Text.strip()
+        if raw_tol:
+            tol = core.parse_length(doc, raw_tol)
+            if tol is None or tol < 0:
+                return None, u"Can't read tolerance \"{}\".".format(raw_tol)
+        return core.Rule(prop, op, a, b, tol), None
+
+    def show_error(self, text):
+        if text:
+            self.error.Text = text + u" This rule is ignored."
+            self.error.Visibility = Visibility.Visible
+        else:
+            self.error.Visibility = Visibility.Collapsed
+
+
+# --------------------------------------------------------------------------
+# Window
+# --------------------------------------------------------------------------
+class AdvFilterWindow(forms.WPFWindow):
+    def __init__(self, doc, uidoc, dry_run=False, presets_path=None):
+        forms.WPFWindow.__init__(self, XAML)
+        self.doc = doc
+        self.uidoc = uidoc
+        self.dry_run = dry_run
+        self.presets_path = presets_path
+        self.action = None
+        self.result_ids = []
+        self.result_rows = []
+        self.rules = []
+        self.ds = core.Dataset(doc, [])
+        self._rows = []                  # _RuleRow
+        self._leaves = {}                # key -> leaf _Node
+        self._roots = []
+        self._busy = False
+        self._mask_key = None
+        self._mask = []
+        self._missing = {}
+
+        if dry_run:
+            self.Title = u"Advanced Filter (dry run: nothing will change)"
+
+        self._timer = DispatcherTimer()
+        self._timer.Interval = TimeSpan.FromMilliseconds(250)
+        self._timer.Tick += self._on_timer
+        self._search_timer = DispatcherTimer()
+        self._search_timer.Interval = TimeSpan.FromMilliseconds(250)
+        self._search_timer.Tick += self._on_search_timer
+
+        self._build_scope_box()
+        self._el("SearchBox").TextChanged += lambda s, a: self._restart(self._search_timer)
+        self._el("CheckAllButton").Click += lambda s, a: self._check_shown(True)
+        self._el("CheckNoneButton").Click += lambda s, a: self._check_shown(False)
+        self._el("AddRuleButton").Click += lambda s, a: self.add_rule()
+        self._el("SelectButton").Click += lambda s, a: self._finish("select")
+        self._el("AddSelButton").Click += lambda s, a: self._finish("add")
+        self._el("IsolateButton").Click += lambda s, a: self._finish("isolate")
+        self._el("ReportButton").Click += self._on_report
+        self._el("SavePresetButton").Click += self._on_save_preset
+        self._el("LoadPresetButton").Click += self._on_load_preset
+        self._el("CloseButton").Click += lambda s, a: self.Close()
+
+        self.add_rule()
+        self._load_scope(self._scopes[self._el("ScopeBox").SelectedIndex])
+
+    # -- helpers ---------------------------------------------------------------
+    def _el(self, name):
+        el = self.FindName(name)
+        if el is None:
+            raise Exception("'{}' not found in advfilter_window.xaml".format(name))
+        return el
+
+    @staticmethod
+    def _restart(timer):
+        timer.Stop()
+        timer.Start()
+
+    def schedule_refresh(self):
+        if not self._busy:
+            self._restart(self._timer)
+
+    def _on_timer(self, sender, args):
+        self._timer.Stop()
+        self.refresh()
+
+    # -- scope -----------------------------------------------------------------
+    def _build_scope_box(self):
+        box = self._el("ScopeBox")
+        self._scopes = []
+        n_sel = self.uidoc.Selection.GetElementIds().Count
+        if n_sel:
+            box.Items.Add(u"Current selection ({})".format(n_sel))
+            self._scopes.append(core.SCOPE_SELECTION)
+        box.Items.Add(u"Active view: {}".format(self.doc.ActiveView.Name))
+        self._scopes.append(core.SCOPE_VIEW)
+        box.Items.Add(u"Whole project")
+        self._scopes.append(core.SCOPE_PROJECT)
+        box.SelectedIndex = 0
+        self._scope_index = 0
+        box.SelectionChanged += self._on_scope
+
+    def _on_scope(self, sender, args):
+        box = self._el("ScopeBox")
+        if self._busy or box.SelectedIndex == self._scope_index:
+            return
+        scope = self._scopes[box.SelectedIndex]
+        if not self._load_scope(scope):
+            self._busy = True
+            box.SelectedIndex = self._scope_index
+            self._busy = False
+            return
+        self._scope_index = box.SelectedIndex
+
+    def _load_scope(self, scope):
+        """Read the scope's elements and rebuild the tree. False = cancelled."""
+        try:
+            count = core.scope_count(self.doc, self.uidoc, scope)
+        except Exception as ex:
+            forms.alert(u"Can't search this scope:\n{}".format(ex))
+            return False
+        if count > core.LARGE_SCOPE and not forms.alert(
+                u"This scope has {:,} elements. Reading them can take a few "
+                u"seconds, and each new rule property adds a few more.\n\n"
+                u"Continue?".format(count), yes=True, no=True):
+            return False
+        unticked = set(k for k, n in self._leaves.items()
+                       if n.cb.IsChecked != True)
+        self.Cursor = Cursors.Wait
+        try:
+            self.ds = core.Dataset(self.doc,
+                                   core.collect(self.doc, self.uidoc, scope))
+        finally:
+            self.Cursor = None
+        self._mask_key = None
+        self._build_tree(unticked)
+        self._el("ScopeInfo").Text = u"{:,} elements".format(len(self.ds))
+        self.refresh()
+        return True
+
+    # -- tree ------------------------------------------------------------------
+    def _build_tree(self, unticked=None):
+        tree = self._el("TypeTree")
+        tree.Items.Clear()
+        self._leaves = {}
+        self._roots = []
+        data = self.ds.tree()
+        expand = len(data) <= 3
+        for cat in sorted(data):
+            cnode = _Node(cat, bold=True)
+            cnode.item.IsExpanded = expand
+            for fam in sorted(data[cat]):
+                fnode = _Node(fam, parent=cnode)
+                for typ in sorted(data[cat][fam]):
+                    key = (cat, fam, typ)
+                    leaf = _Node(typ, parent=fnode, key=key)
+                    leaf.total = data[cat][fam][typ]
+                    leaf.search = u" ".join(key).lower()
+                    if unticked and key in unticked:
+                        leaf.cb.IsChecked = False
+                    self._leaves[key] = leaf
+                    fnode.total += leaf.total
+                for leaf in fnode.children:
+                    leaf.cb.Click += self._node_click(leaf)
+                fnode.cb.Click += self._node_click(fnode)
+                self._sync(fnode)
+                cnode.total += fnode.total
+            cnode.cb.Click += self._node_click(cnode)
+            self._sync(cnode)
+            tree.Items.Add(cnode.item)
+            self._roots.append(cnode)
+        self._apply_search()
+
+    def _node_click(self, node):
+        def handler(sender, args):
+            state = node.cb.IsChecked == True
+            for leaf in node.leaves():
+                leaf.cb.IsChecked = state
+            for child in node.children:
+                if child.key is None:
+                    child.cb.IsChecked = state
+            parent = node.parent
+            while parent is not None:
+                self._sync(parent)
+                parent = parent.parent
+            self.refresh()
+        return handler
+
+    @staticmethod
+    def _sync(node):
+        states = set(c.cb.IsChecked for c in node.children)
+        if len(states) == 1:
+            node.cb.IsChecked = states.pop()
+        else:
+            node.cb.IsChecked = None
+
+    def _shown_leaves(self):
+        for leaf in self._leaves.values():
+            if leaf.item.Visibility == Visibility.Visible:
+                yield leaf
+
+    def _check_shown(self, state):
+        for leaf in self._shown_leaves():
+            leaf.cb.IsChecked = state
+        for cnode in self._roots:
+            for fnode in cnode.children:
+                self._sync(fnode)
+            self._sync(cnode)
+        self.refresh()
+
+    def _on_search_timer(self, sender, args):
+        self._search_timer.Stop()
+        self._apply_search()
+
+    def _apply_search(self):
+        words = self._el("SearchBox").Text.lower().split()
+        for cnode in self._roots:
+            cat_shown = False
+            for fnode in cnode.children:
+                fam_shown = False
+                for leaf in fnode.children:
+                    shown = all(w in leaf.search for w in words)
+                    leaf.item.Visibility = (Visibility.Visible if shown
+                                            else Visibility.Collapsed)
+                    fam_shown = fam_shown or shown
+                fnode.item.Visibility = (Visibility.Visible if fam_shown
+                                         else Visibility.Collapsed)
+                if words:
+                    fnode.item.IsExpanded = fam_shown
+                cat_shown = cat_shown or fam_shown
+            cnode.item.Visibility = (Visibility.Visible if cat_shown
+                                     else Visibility.Collapsed)
+            if words:
+                cnode.item.IsExpanded = cat_shown
+
+    def ticked_keys(self):
+        return set(k for k, n in self._leaves.items() if n.cb.IsChecked == True)
+
+    def ticked_rows(self):
+        keys = self.ticked_keys()
+        return [i for i, k in enumerate(self.ds.keys) if k in keys]
+
+    # -- rules -----------------------------------------------------------------
+    def add_rule(self, rule=None):
+        row = _RuleRow(self)
+        self._busy = True
+        try:
+            if rule is not None:
+                row.load(rule)
+        finally:
+            self._busy = False
+        self._rows.append(row)
+        self._el("RulesPanel").Children.Add(row.panel)
+        self.schedule_refresh()
+        return row
+
+    def remove_rule(self, row):
+        self._el("RulesPanel").Children.Remove(row.panel)
+        self._rows.remove(row)
+        self.refresh()
+
+    def _clear_rules(self):
+        self._el("RulesPanel").Children.Clear()
+        self._rows = []
+
+    def _read_rules(self):
+        rules = []
+        bad = 0
+        for row in self._rows:
+            rule, err = row.read()
+            row.show_error(err)
+            if err:
+                bad += 1
+            if rule is not None:
+                rules.append(rule)
+        return rules, bad
+
+    # -- counting --------------------------------------------------------------
+    def refresh(self):
+        self.rules, bad = self._read_rules()
+        key = tuple(tuple(sorted(r.to_dict().items())) for r in self.rules)
+        if key != self._mask_key:
+            self.Cursor = Cursors.Wait
+            try:
+                self._mask, self._missing = self.ds.rule_mask(self.rules)
+            finally:
+                self.Cursor = None
+            self._mask_key = key
+        mask = self._mask
+        rules_active = bool(self.rules)
+
+        passing = {}
+        for i, k in enumerate(self.ds.keys):
+            if mask[i]:
+                passing[k] = passing.get(k, 0) + 1
+        for cnode in self._roots:
+            c_pass = 0
+            for fnode in cnode.children:
+                f_pass = 0
+                for leaf in fnode.children:
+                    n = passing.get(leaf.key, 0)
+                    leaf.set_label(n, rules_active)
+                    if rules_active and not n:
+                        leaf.text.Foreground = MUTED_BRUSH
+                    else:
+                        leaf.text.ClearValue(TextBlock.ForegroundProperty)
+                    f_pass += n
+                fnode.set_label(f_pass, rules_active)
+                c_pass += f_pass
+            cnode.set_label(c_pass, rules_active)
+
+        ticked = self.ticked_keys()
+        self.result_rows = [i for i, k in enumerate(self.ds.keys)
+                            if mask[i] and k in ticked]
+        status = u"Matching: {:,} of {:,}".format(len(self.result_rows),
+                                                  len(self.ds))
+        notes = []
+        no_value = sum(self._missing.values())
+        if no_value:
+            notes.append(u"{:,} dropped for having no value".format(no_value))
+        if bad:
+            notes.append(u"{} rule(s) ignored".format(bad))
+        status_el = self._el("StatusText")
+        status_el.Text = status
+        status_el.ToolTip = u"; ".join(notes) if notes else None
+        if notes:
+            status_el.Text = status + u"  ({})".format(u"; ".join(notes))
+        for name in ("SelectButton", "AddSelButton", "IsolateButton"):
+            self._el(name).IsEnabled = bool(self.result_rows)
+
+    # -- actions ---------------------------------------------------------------
+    def _finish(self, action):
+        self.refresh()
+        if not self.result_rows:
+            forms.alert(u"Nothing matches.")
+            return
+        self.action = action
+        self.result_ids = [self.ds.ids[i] for i in self.result_rows]
+        self.Close()
+
+    def _on_report(self, sender, args):
+        self.refresh()
+        print_report(self.ds, self.result_rows,
+                     u"Advanced Filter: {:,} matching elements"
+                     .format(len(self.result_rows)), self.rules)
+
+    # -- presets ---------------------------------------------------------------
+    def _preset_data(self):
+        ticked = self.ticked_keys()
+        types = None
+        if len(ticked) != len(self._leaves):
+            types = [list(k) for k in sorted(ticked)]
+        return {"types": types, "rules": [r.to_dict() for r in self.rules]}
+
+    def _on_save_preset(self, sender, args):
+        if not self.presets_path:
+            return
+        self.refresh()
+        presets = core.load_presets(self.presets_path)
+        name = forms.ask_for_string(prompt=u"Preset name:",
+                                    title=u"Save Advanced Filter preset")
+        if not name:
+            return
+        if name in presets and not forms.alert(
+                u"Replace the preset \"{}\"?".format(name), yes=True, no=True):
+            return
+        presets[name] = self._preset_data()
+        try:
+            core.save_presets(self.presets_path, presets)
+        except Exception as ex:
+            forms.alert(u"Couldn't save the preset:\n{}".format(ex))
+
+    def _on_load_preset(self, sender, args):
+        presets = core.load_presets(self.presets_path)
+        if not presets:
+            forms.alert(u"No presets saved yet. Use Save… first.")
+            return
+        name = forms.SelectFromList.show(sorted(presets),
+                                         title=u"Load Advanced Filter preset",
+                                         button_name=u"Load")
+        if not name:
+            return
+        self.apply_preset(presets[name])
+
+    def apply_preset(self, data):
+        types = data.get("types")
+        keys = None if types is None else set(tuple(t) for t in types)
+        for k, leaf in self._leaves.items():
+            leaf.cb.IsChecked = keys is None or k in keys
+        for cnode in self._roots:
+            for fnode in cnode.children:
+                self._sync(fnode)
+            self._sync(cnode)
+        self._clear_rules()
+        for d in data.get("rules") or []:
+            rule = core.Rule.from_dict(d)
+            if rule is not None:
+                self.add_rule(rule)
+        if not self._rows:
+            self.add_rule()
+        self.refresh()
