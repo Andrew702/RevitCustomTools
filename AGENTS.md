@@ -38,7 +38,7 @@ To show a new button in the palette, add a `(label, panel, button)` entry to `TO
 - Always pass a category or class filter to `FilteredElementCollector`.
 
 ## Testing with the live model (MCP server `revit`)
-Requires Revit open, the pyRevit Routes Server turned on, and ClaudeBridge loaded.
+Requires Revit open, the pyRevit Routes Server turned on, and ClaudeBridge loaded. See [tools/revit_mcp/README.md](tools/revit_mcp/README.md) for how it works and how to set it up.
 - `revit_ping` checks the connection. `revit_selection` and `revit_get_elements` read the model.
 - `revit_exec` runs code in Revit inside a TransactionGroup that is **always rolled back**. Use it freely to try API calls and test lib functions on the current selection.
 - `revit_exec_commit` keeps the changes. Only use it after the user explicitly asks.

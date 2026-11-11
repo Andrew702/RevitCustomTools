@@ -8,6 +8,7 @@ Config (env vars, all optional):
 import json
 import os
 import urllib.error
+import urllib.parse
 import urllib.request
 
 try:  # mcp SDK 2.x
@@ -34,7 +35,9 @@ def _token():
 
 
 def _call(method, path, payload=None):
-    url = BASE + "/claude" + path
+    # pyRevit Routes does not pass HTTP headers through to handlers, so the
+    # token must travel in the query string (GET) or JSON body (POST).
+    url = BASE + "/claude" + path + "?" + urllib.parse.urlencode({"token": _token()})
     data = None
     headers = {"X-Claude-Token": _token()}
     if payload is not None:
@@ -50,7 +53,7 @@ def _call(method, path, payload=None):
         return f"HTTP {e.code}: {body}"
     except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
         return (
-            f"Cannot reach Revit bridge at {url}: {e}. Is Revit open, the pyRevit "
+            f"Cannot reach Revit bridge at {url.split('?')[0]}: {e}. Is Revit open, the pyRevit "
             "Routes server enabled, and ClaudeBridge.extension loaded?"
         )
     try:
