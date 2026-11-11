@@ -91,10 +91,14 @@ TOOLS = [
         ("Rectangle", "Measure", "Measure Rectangle"),
         ("Polyline", "Measure", "Measure Polyline"),
     ]),
+    ("Levels", [
+        ("Check Levels", "Levels", "Check Levels"),
+    ]),
 ]
 
 # Section header icons (Segoe MDL2 / Fluent icon codes). Unlisted -> SECTION_ICON_DEFAULT.
-SECTION_ICONS = {"Align": u"\uE8E4", "Selection": u"\uE8B3", "Measure": u"\uED5E"}
+SECTION_ICONS = {"Align": u"\uE8E4", "Selection": u"\uE8B3", "Measure": u"\uED5E",
+                 "Levels": u"\uE8FD"}
 SECTION_ICON_DEFAULT = u""
 
 # Ribbon panels to hide (their buttons still work from the palette).

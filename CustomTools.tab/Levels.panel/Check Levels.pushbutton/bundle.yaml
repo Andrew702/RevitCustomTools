@@ -1,0 +1,16 @@
+title: Check Levels
+tooltip: >-
+  Find MEP elements that will disconnect when a level moves, before you move it.
+
+  1) Select some elements (the whole connected run is checked), or select
+  nothing to scan the active view.
+  2) Click Check Levels and read the report.
+  3) Choose Fix to re-associate elements to their run's level. They keep
+  their exact position.
+
+  Flags: runs that mix levels, elements with no level, and elements hosted on
+  a floor / ceiling / linked face or a reference plane. Hosted elements are
+  listed for manual Pick New Host.
+
+  Shift+Click: dry run (report only, nothing changes).
+author: Andrew Hany
