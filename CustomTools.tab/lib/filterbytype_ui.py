@@ -1,193 +1,233 @@
 # -*- coding: utf-8 -*-
-"""Entry point for the "Advanced Filter" (FilterByType) button.
+"""Logic for the "Advanced Filter" (FilterByType) button: narrow the current
+selection by Family / Type, then (optionally) by size.
 
-Opens the Advanced Filter window (advfilter_window.py) on the current
-selection, or on the active view when nothing is selected, then applies what
-the user chose: Select, Add to selection or Isolate.
-
-Shift+Click = dry run: the window works as usual, but instead of changing the
-selection or the view it reports what would have been selected.
-
-Every run writes its steps to %TEMP%\\advfilter_timing.log as they happen
-(only slow ones on a normal click), so after a hang or crash the last line
-shows where it stopped.
-
-Ctrl+Click = timing run (pyRevit debug mode): prints how long each step took,
-then, once Revit is idle again, shows (and appends to
-%TEMP%\\advfilter_timing.log) the time between each step of closing: button
-click, window Closing / Closed, ShowDialog returning, applying the result,
-releasing memory, the end of the script, and Revit becoming idle. The last gap
-is time spent outside the tool (pyRevit cleanup, Revit redraw).
+1. Pick entries from one list, grouped by category: whole families
+   ("Family  (all types, N)") and/or single "Family : Type  (N)" entries.
+2. If the kept elements come in more than one size, pick the sizes to keep
+   (Cancel keeps every size).
+The selection is then set to what is left. Plain pyRevit dialogs only.
 """
 from __future__ import print_function
 
-import io
-import time
+from collections import OrderedDict
 
-from System import EventHandler
-from System.Collections.Generic import List
-from Autodesk.Revit.UI import TaskDialog
-from Autodesk.Revit.UI.Events import IdlingEventArgs
+from pyrevit import revit, DB, forms
 
-from pyrevit import revit, DB, forms, script, EXEC_PARAMS, HOST_APP
+ALL_GROUP = "<All categories>"
+FAMILY_GROUP = "<Families>"
+NO_SIZE = u"(no size)"
 
-import mepalign_core as mcore
-import advfilter_core as core
-from advfilter_core import get_type_name  # noqa: F401  (kept for old imports)
-from advfilter_window import AdvFilterWindow, print_report
-
-ACTION_WORDS = {"select": u"select", "add": u"add to the selection",
-                "isolate": u"isolate"}
+_SIZE_BIP = getattr(DB.BuiltInParameter, "RBS_CALCULATED_SIZE", None)
+_DIM_NAMES = ((u"W", (u"Width", u"Duct Width")),
+              (u"H", (u"Height", u"Duct Height")),
+              (u"Ø", (u"Diameter", u"Nominal Diameter")))
 
 
-def _presets_path():
+def get_type_name(t):
+    p = t.get_Parameter(DB.BuiltInParameter.SYMBOL_NAME_PARAM)
+    if p and p.AsString():
+        return p.AsString()
     try:
-        return script.get_universal_data_file("advfilter_presets", "json")
+        return t.Name
     except Exception:
-        return None
+        return DB.Element.Name.GetValue(t)
 
 
-def _timing_lines(marks):
-    marks = sorted(marks, key=lambda m: m[1])
-    lines = []
-    for (label_a, ta), (label_b, tb) in zip(marks, marks[1:]):
-        lines.append(u"{:>7.3f} s  {} \u2192 {}".format(tb - ta, label_a, label_b))
-    if len(marks) > 1:
-        lines.append(u"{:>7.3f} s  total".format(marks[-1][1] - marks[0][1]))
-    return lines
-
-
-def _log(lines):
+def get_family_name(t):
     try:
-        path = core.log_path()
-        with io.open(path, "a", encoding="utf-8") as f:
-            f.write(u"--- {}\n".format(time.strftime("%Y-%m-%d %H:%M:%S")))
-            for line in lines:
-                f.write(line + u"\n")
-        return path
+        return t.FamilyName or u"-"
     except Exception:
-        return None
+        return u"-"
 
 
-def _report_when_idle(marks):
-    """Debug only: once Revit is idle again, show the gaps between the
-    closing steps, including the time after the script ended."""
-    uiapp = HOST_APP.uiapp
-    holder = []
-
-    def on_idle(sender, args):
-        uiapp.Idling -= holder[0]
-        lines = _timing_lines(marks + [(u"Revit idle", time.time())])
-        path = _log(lines)
-        TaskDialog.Show(
-            u"Advanced Filter timing",
-            u"\n".join(lines) +
-            u"\n\nA long \"script end \u2192 Revit idle\" means the time is "
-            u"spent after the tool finished (pyRevit cleanup or Revit "
-            u"redrawing the selection)." +
-            (u"\n\nSaved to {}".format(path) if path else u""))
-
-    holder.append(EventHandler[IdlingEventArgs](on_idle))
-    uiapp.Idling += holder[0]
+def group_by_type(doc, ids):
+    """{category: {family: {"Family : Type": [ids]}}} for elements that have
+    a type."""
+    groups = {}
+    for eid in ids:
+        el = doc.GetElement(eid)
+        if el is None or el.Category is None:
+            continue
+        el_type = doc.GetElement(el.GetTypeId())
+        if el_type is None:
+            continue
+        fam = get_family_name(el_type)
+        label = u"{} : {}".format(fam, get_type_name(el_type))
+        (groups.setdefault(el.Category.Name, {})
+               .setdefault(fam, {})
+               .setdefault(label, []).append(eid))
+    return groups
 
 
-def _select_by_category(uidoc, timer, by_cat):
-    """Ctrl+Click only: select one category at a time, logging each one
-    BEFORE the call. If Revit crashes inside SetElementIds, the last log
-    line names the category that did it."""
-    for cat in sorted(by_cat, key=lambda c: len(by_cat[c])):
-        ids = by_cat[cat]
-        timer.write(u"  probe: selecting {} ({:,})...".format(cat, len(ids)))
-        timer.restart()
-        uidoc.Selection.SetElementIds(List[DB.ElementId](ids))
-        timer.lap(u"  probe: {} ok".format(cat))
-    uidoc.Selection.SetElementIds(List[DB.ElementId]())
+def build_choices(groups):
+    """(context for SelectFromList, {shown string: [(category, ids)]}).
+
+    Each category group lists its families first ("Family  (all types, N)",
+    only for families with more than one type) and then
+    "Family : Type  (N)". ALL_GROUP lists every type tagged "[Category] ...",
+    FAMILY_GROUP every family tagged the same way, so search works across
+    everything. Every shown string maps straight to its ids, so a picked
+    string never has to be parsed back.
+    """
+    context = OrderedDict()
+    lookup = {}
+    all_items = []
+    family_items = []
+
+    def add(shown, cat, ids):
+        # The same text can appear under two categories: merge them, since
+        # picking it from the category list means that category.
+        lookup.setdefault(shown, []).append((cat, ids))
+
+    for cat in sorted(groups):
+        fam_lines = []
+        type_lines = []
+        for fam in sorted(groups[cat]):
+            types = groups[cat][fam]
+            if len(types) > 1:
+                fam_ids = [eid for label in types for eid in types[label]]
+                shown = u"{}  (all types, {})".format(fam, len(fam_ids))
+                tagged = u"[{}] {}".format(cat, shown)
+                fam_lines.append(shown)
+                family_items.append(tagged)
+                add(shown, cat, fam_ids)
+                lookup[tagged] = [(cat, fam_ids)]
+            for label in sorted(types):
+                ids = types[label]
+                shown = u"{}  ({})".format(label, len(ids))
+                tagged = u"[{}] {}".format(cat, shown)
+                type_lines.append(shown)
+                all_items.append(tagged)
+                add(shown, cat, ids)
+                lookup[tagged] = [(cat, ids)]
+        context[cat] = fam_lines + type_lines
+    context[ALL_GROUP] = all_items
+    if family_items:
+        context[FAMILY_GROUP] = family_items
+    return context, lookup
 
 
-def _apply(doc, uidoc, action, ids):
-    if action == "select":
-        uidoc.Selection.SetElementIds(List[DB.ElementId](ids))
-    elif action == "add":
-        current = list(uidoc.Selection.GetElementIds())
-        seen = set(mcore.eid_int(i) for i in current)
-        for eid in ids:
-            if mcore.eid_int(eid) not in seen:
-                current.append(eid)
-        uidoc.Selection.SetElementIds(List[DB.ElementId](current))
-    elif action == "isolate":
-        view = doc.ActiveView
-        if not view.CanUseTemporaryVisibilityModes():
-            forms.alert(u"The active view can't isolate elements.")
-            return
-        with revit.Transaction(u"Advanced Filter: isolate"):
-            view.IsolateElementsTemporary(List[DB.ElementId](ids))
+def picked_ids(picked, lookup):
+    """ElementIds for the picked strings, without duplicates (the same
+    element can be reached from its family, its type and ALL_GROUP)."""
+    seen = set()
+    result = []
+    for p in picked:
+        for _cat, ids in lookup.get(p, []):
+            for eid in ids:
+                key = eid.ToString()
+                if key not in seen:
+                    seen.add(key)
+                    result.append(eid)
+    return result
 
 
+# --------------------------------------------------------------------------
+# Sizes
+# --------------------------------------------------------------------------
+def _length_param(src, names):
+    for name in names:
+        p = src.LookupParameter(name)
+        if p is not None and p.HasValue and \
+                p.StorageType == DB.StorageType.Double:
+            return p.AsDouble()
+    return None
+
+
+def _fmt_length(doc, feet):
+    try:
+        return DB.UnitFormatUtils.Format(doc.GetUnits(), DB.SpecTypeId.Length,
+                                         feet, False)
+    except Exception:
+        return u"{:g} mm".format(round(feet * 304.8, 1))
+
+
+def size_label(doc, el):
+    """Revit's Size text (ducts, pipes, fittings, conduit, trays...), else
+    the family's Width / Height / Diameter, else NO_SIZE."""
+    if _SIZE_BIP is not None:
+        p = el.get_Parameter(_SIZE_BIP)
+        if p is not None and p.HasValue:
+            s = p.AsString()
+            if s:
+                return s
+    el_type = doc.GetElement(el.GetTypeId())
+    parts = []
+    for tag, names in _DIM_NAMES:
+        v = _length_param(el, names)
+        if v is None and el_type is not None:
+            v = _length_param(el_type, names)
+        if v is not None:
+            parts.append(u"{} {}".format(tag, _fmt_length(doc, v)))
+    return u" × ".join(parts) if parts else NO_SIZE
+
+
+def group_by_size(doc, ids):
+    """OrderedDict {size label: [ids]}, sorted by label (NO_SIZE last)."""
+    sizes = {}
+    for eid in ids:
+        el = doc.GetElement(eid)
+        if el is None:
+            continue
+        try:
+            label = size_label(doc, el)
+        except Exception:
+            label = NO_SIZE
+        sizes.setdefault(label, []).append(eid)
+    order = sorted((k for k in sizes if k != NO_SIZE), key=lambda k: k.lower())
+    if NO_SIZE in sizes:
+        order.append(NO_SIZE)
+    return OrderedDict((k, sizes[k]) for k in order)
+
+
+def pick_sizes(doc, ids):
+    """Ask which sizes to keep. Returns the ids to keep (all of them if
+    there is only one size, or if the user cancels / picks nothing)."""
+    sizes = group_by_size(doc, ids)
+    if len(sizes) < 2:
+        return ids
+    shown = OrderedDict(
+        (u"{}  ({})".format(label, len(sizes[label])), sizes[label])
+        for label in sizes)
+    picked = forms.SelectFromList.show(
+        list(shown.keys()),
+        title="Keep only these sizes (Cancel = keep all sizes)",
+        multiselect=True,
+        button_name="Select",
+    )
+    if not picked:
+        return ids
+    result = []
+    for p in picked:
+        result.extend(shown.get(p, []))
+    return result
+
+
+# --------------------------------------------------------------------------
 def run():
     doc = revit.doc
-    uidoc = revit.uidoc
-    dry_run = bool(EXEC_PARAMS.config_mode)     # Shift+Click
-    debug = bool(getattr(EXEC_PARAMS, "debug_mode", False))     # Ctrl+Click
-    timer = core.Timer(debug, core.log_path())
-    timer.start(u"Advanced Filter{}{}: {:,} selected, view type {}".format(
-        u" (debug)" if debug else u"", u" (dry run)" if dry_run else u"",
-        uidoc.Selection.GetElementIds().Count, doc.ActiveView.ViewType))
-    marks = [(u"button pressed", time.time())]
+    selection = revit.get_selection()
+    if not selection.element_ids:
+        forms.alert("Select some elements first.", exitscript=True)
 
-    win = AdvFilterWindow(doc, uidoc, dry_run=dry_run,
-                          presets_path=_presets_path(), timer=timer)
-    marks.append((u"window ready", time.time()))
-    timer.write(u"window ready")
-    try:
-        win.ShowDialog()
-        marks.append((u"ShowDialog returned", time.time()))
-        timer.write(u"window closed, action: {}".format(win.action))
-        if win.action:
-            ids = win.result_ids
-            if not dry_run and win.action in ("select", "add"):
-                ids, dropped = core.selectable_ids(doc, doc.ActiveView, ids)
-                if dropped:
-                    timer.write(u"left out {:,} elements: {}".format(
-                        len(dropped), u", ".join(
-                            u"{} ({})".format(mcore.eid_int(e), why)
-                            for e, why in dropped[:10])))
-            for cat, n, sample in win.result_cats:
-                timer.write(u"  {:>6,}  {}   e.g. {}".format(
-                    n, cat, u", ".join(str(x) for x in sample)))
-            if debug and not dry_run and win.action in ("select", "add"):
-                keep = set(mcore.eid_int(e) for e in ids)
-                by_cat = {}
-                for cat, cat_ids in win.result_by_cat.items():
-                    kept = [e for e in cat_ids if mcore.eid_int(e) in keep]
-                    if kept:
-                        by_cat[cat] = kept
-                _select_by_category(uidoc, timer, by_cat)
-            # Written before the call: if Revit hangs inside it, the log
-            # ends here.
-            timer.write(u"applying {} to {:,} elements...".format(
-                win.action, len(ids)))
-            timer.restart()
-            if dry_run:
-                print_report(win.ds, win.result_rows,
-                             u"Dry run: would {} {:,} elements"
-                             .format(ACTION_WORDS[win.action], len(ids)),
-                             win.rules)
-            else:
-                _apply(doc, uidoc, win.action, ids)
-            marks.append((u"{} {:,} elements done".format(win.action, len(ids)),
-                          time.time()))
-            timer.lap(u"{} {:,} elements done".format(win.action, len(ids)))
-    finally:
-        win.release()
-        marks.append((u"memory released", time.time()))
-        timer.write(u"script end")
-        if debug:
-            marks.extend(win.marks)
-            output = script.get_output()
-            output.print_md(u"### Advanced Filter timings")
-            for line in timer.lines():
-                print(line)
-            marks.append((u"script end", time.time()))
-            for line in _timing_lines(marks):
-                print(line)
-            _report_when_idle(marks)
+    groups = group_by_type(doc, selection.element_ids)
+    if not groups:
+        forms.alert("Nothing in the selection has a family type.",
+                    exitscript=True)
+
+    context, lookup = build_choices(groups)
+    picked = forms.SelectFromList.show(
+        context,
+        title="Keep only these families / types",
+        multiselect=True,
+        group_selector_title="Category:",
+        default_group=ALL_GROUP,
+        button_name="Next",
+    )
+    if not picked:
+        forms.alert("Nothing picked, selection unchanged.", exitscript=True)
+
+    ids = picked_ids(picked, lookup)
+    ids = pick_sizes(doc, ids)
+    selection.set_to(ids)

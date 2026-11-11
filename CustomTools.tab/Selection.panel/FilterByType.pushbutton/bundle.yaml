@@ -2,17 +2,11 @@ title: |-
   Advanced
   Filter
 tooltip: >-
-  Find elements by Category › Family › Type, size, orientation,
-  elevation or any parameter.
+  Narrow the current selection by family, type and size.
 
-  Searches the current selection, or the active view / whole project when
-  nothing is selected. Tick types in the tree and add rules such as
-  Width = 300 mm, Orientation is Vertical, Plan direction = 90°,
-  Level is "L02", Elevation: bottom between 2700 and 3000, or any
-  instance / type parameter (Mark, System Type, Flow...). A live count
-  shows how many match. Then Select, Add to selection, Isolate or Report.
-  Ticks and rules can be saved as presets.
-
-  Shift+Click: dry run (report only, nothing changes).
-  Ctrl+Click: print step timings.
+  Select elements, click the button, then tick whole families or single
+  Family : Type entries in the list (grouped by category, searchable).
+  If the kept elements have more than one size (e.g. 300x200, 100ø, or a
+  family's Width / Height / Diameter), a second list lets you keep only
+  some sizes; Cancel keeps them all.
 author: Andrew Hany
