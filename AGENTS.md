@@ -47,6 +47,7 @@ Requires Revit open, the pyRevit Routes Server turned on, and ClaudeBridge loade
 ## Workflow skills
 - `new-pyrevit-tool`: scaffold a new button.
 - `revit-api-check`: confirm an API member exists before using it.
+- `revit-api-reference`: offline Revit 2025 API reference (all DB and UI types and members). It is generated. Rebuild it with `python tools/gen_api_skill.py`, which needs `dotnet tool install --global dll2llm` and Revit 2025 installed.
 - `test-in-revit`: try a tool against the live model.
 - `ship-tool`: review, then commit.
 - The `revit-api-reviewer` agent reviews diffs for Revit-specific bugs.

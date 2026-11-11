@@ -18,8 +18,9 @@ Work through these in order and stop at the first one that settles it:
    el = doc.GetElement(list(uidoc.Selection.GetElementIds())[0])
    print(el.Location.Curve.Direction)
    ```
-2. **Docs.** WebFetch `https://www.revitapidocs.com/2025/` and search for the member, or use the class page. Check the "since" and "obsolete" notes.
-3. **pyRevit wrappers.** Grep `%APPDATA%\pyRevit-Master\pyrevitlib\pyrevit` (for example `revit/`, `forms/`, `script.py`) for helpers already in place.
+2. **Offline reference.** Use the `revit-api-reference` skill (works with Revit closed). Grep its `INDEX.md` for `| TypeName |` to find the topic file, then grep that file for `] TypeName` and read only that section. It is generated from the installed Revit 2025 DLL, so whether a member exists, its name and its signature are exact. It says nothing about runtime behaviour.
+3. **Docs.** WebFetch `https://www.revitapidocs.com/2025/` and search for the member, or use the class page. Check the "since" and "obsolete" notes.
+4. **pyRevit wrappers.** Grep `%APPDATA%\pyRevit-Master\pyrevitlib\pyrevit` (for example `revit/`, `forms/`, `script.py`) for helpers already in place.
 
 ## Known 2024–2025 traps
 - `ElementId.IntegerValue` is obsolete. Use `.Value`, or `core.eid_int()`.
