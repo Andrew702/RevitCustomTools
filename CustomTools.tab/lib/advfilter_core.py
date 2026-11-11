@@ -130,14 +130,22 @@ def scope_collector(doc, uidoc, scope):
 
 def scope_count(doc, uidoc, scope):
     col = scope_collector(doc, uidoc, scope)
-    return col.GetElementCount() if col is not None else 0
+    if col is None:
+        return 0
+    try:
+        return col.GetElementCount()
+    finally:
+        col.Dispose()
 
 
 def collect(doc, uidoc, scope):
     col = scope_collector(doc, uidoc, scope)
     if col is None:
         return []
-    return list(col)
+    try:
+        return list(col)
+    finally:
+        col.Dispose()          # don't leave it for the finalizer
 
 
 # --------------------------------------------------------------------------
@@ -913,6 +921,18 @@ class Dataset(object):
 
     def __len__(self):
         return len(self.elements)
+
+    def release(self):
+        """Drop every Revit object this dataset holds (elements, types,
+        cached values), so they can be freed now rather than when pyRevit
+        tears the script engine down. Only use after the window is closed."""
+        self.elements = []
+        self.types = []
+        self.ids = []
+        self.keys = []
+        self.rows_by_key = {}
+        self._values = {}
+        self.ctx = None
 
     def values(self, prop):
         """Value of a property for every row (read once, then cached).

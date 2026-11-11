@@ -9,6 +9,7 @@ matching ElementIds; filterbytype_ui.run() applies them.
 from __future__ import print_function
 
 import os.path as op
+import time
 from collections import OrderedDict
 
 import clr
@@ -431,6 +432,7 @@ class AdvFilterWindow(forms.WPFWindow):
                  timer=None):
         forms.WPFWindow.__init__(self, XAML)
         self.timer = timer or core.Timer(False)
+        self.marks = []                  # (label, time.time()) around closing
         self.doc = doc
         self.uidoc = uidoc
         self.dry_run = dry_run
@@ -460,6 +462,7 @@ class AdvFilterWindow(forms.WPFWindow):
         self._search_timer = DispatcherTimer()
         self._search_timer.Interval = TimeSpan.FromMilliseconds(250)
         self._search_timer.Tick += self._on_search_timer
+        self.Closing += lambda s, a: self.mark(u"window Closing event")
         self.Closed += self._on_closed
 
         self._build_scope_box()
@@ -473,7 +476,7 @@ class AdvFilterWindow(forms.WPFWindow):
         self._el("ReportButton").Click += self._on_report
         self._el("SavePresetButton").Click += self._on_save_preset
         self._el("LoadPresetButton").Click += self._on_load_preset
-        self._el("CloseButton").Click += lambda s, a: self.Close()
+        self._el("CloseButton").Click += lambda s, a: self._close(u"Close clicked")
 
         self.add_rule()
         self._load_scope(self._scopes[self._el("ScopeBox").SelectedIndex])
@@ -494,9 +497,47 @@ class AdvFilterWindow(forms.WPFWindow):
         if not self._busy:
             self._restart(self._timer)
 
+    def mark(self, label):
+        self.marks.append((label, time.time()))
+
+    def _close(self, label):
+        """Hide first so the window disappears at once, then close."""
+        self.mark(label)
+        self._timer.Stop()
+        self._search_timer.Stop()
+        self.Hide()
+        self.Close()
+
     def _on_closed(self, sender, args):
         self._timer.Stop()
         self._search_timer.Stop()
+        self.mark(u"window Closed event")
+
+    def release(self):
+        """After the window has closed: drop the WPF tree, the rule rows and
+        every Revit object, so nothing big is left for pyRevit / the garbage
+        collector to clean up when the script ends."""
+        try:
+            self._timer.Tick -= self._on_timer
+            self._search_timer.Tick -= self._on_search_timer
+        except Exception:
+            pass
+        self._timer.Stop()
+        self._search_timer.Stop()
+        try:
+            self._el("TypeTree").Items.Clear()
+            self._el("RulesPanel").Children.Clear()
+        except Exception:
+            pass
+        self._leaves = {}
+        self._roots = []
+        self._rows = []
+        self._params = None
+        self._params_by_key = {}
+        self._mask = []
+        self.rules = []
+        if self.ds is not None:
+            self.ds.release()
 
     def _on_timer(self, sender, args):
         self._timer.Stop()
@@ -790,8 +831,7 @@ class AdvFilterWindow(forms.WPFWindow):
             return
         self.action = action
         self.result_ids = [self.ds.ids[i] for i in self.result_rows]
-        self._search_timer.Stop()
-        self.Close()
+        self._close(u"{} clicked".format(action.capitalize()))
 
     def _on_report(self, sender, args):
         if self._timer.IsEnabled:

@@ -115,8 +115,7 @@
             <TextBlock x:Name="StatusText" DockPanel.Dock="Left"
                        FontWeight="SemiBold" VerticalAlignment="Center"
                        TextWrapping="Wrap" MaxWidth="300"/>
-            <Button x:Name="CloseButton" DockPanel.Dock="Right" Content="Close"
-                    IsCancel="True"/>
+            <Button x:Name="CloseButton" DockPanel.Dock="Right" Content="Close"/>
             <Button x:Name="SelectButton" DockPanel.Dock="Right" Content="Select"
                     Style="{StaticResource PrimaryButton}" IsDefault="True"
                     ToolTip="Replace the selection with the matching elements"/>
