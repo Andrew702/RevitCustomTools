@@ -1,0 +1,19 @@
+title: |-
+  Smart
+  Tag
+tooltip: >-
+  Tag pipes without overlaps, using the right tag for each piping system.
+
+  1) Select pipes, or nothing to tag every pipe visible in the view.
+  2) Click Smart Tag and pick a tag type for each system (remembered per
+  project).
+  3) Click Tag.
+
+  One tag per run (same size and system, through elbows, couplings and
+  valves, stopping at tees). Pipes that already have that tag are skipped.
+  Each tag goes in the first spot clear of other tags, text, fittings and
+  pipes; with no room it gets a leader, or is listed for a manual check.
+
+  Works in plans, sections and elevations.
+  Shift+Click: dry run (report only, nothing changes).
+author: Andrew Hany
