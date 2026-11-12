@@ -12,6 +12,7 @@ No UI here (see smarttag_ui.py). Python 2/3 compatible syntax.
 from __future__ import print_function
 
 import math
+import random
 
 from pyrevit import DB
 from Autodesk.Revit.DB.Plumbing import Pipe
@@ -27,19 +28,30 @@ INLINE_CATS = (int(DB.BuiltInCategory.OST_PipeFitting),
 
 HUGE = 1e12
 
-# Where along the visible part of a segment a tag may go (0..1), best first.
-ALONG = (0.5, 0.35, 0.65, 0.2, 0.8)
+# Slider positions along the visible part of a segment (0..1), best first.
+ALONG = (0.5, 0.4, 0.6, 0.3, 0.7, 0.2, 0.8, 0.1, 0.9)
 # Extra distance from the pipe (in tag heights) for leader candidates.
-LEADER_STEPS = (1.5, 3.0)
+LEADER_STEPS = (1.2, 2.4)
+
+# Solver weights. Preference costs are in the 0..4 range, so one overlap
+# always outweighs any amount of "not the nicest spot".
+W_OVERLAP = 20.0          # tag/leader against another new tag/leader
+W_FIXED = 20.0            # tag against an existing tag/text/fitting/pipe
+W_CROP = 200.0            # tag outside the crop region
+PREF_BELOW = 0.1          # below / left of the pipe instead of above
+PREF_ALONG = 0.6          # x |t - 0.5| * 2: away from the middle
+PREF_LEADER = 2.0         # + step: leader instead of beside the pipe
+PREF_STACK = 1.2          # stacked column in a rack
 
 
 class Options(object):
     def __init__(self):
         self.min_length_mm = 300.0   # shortest visible segment to tag (model)
-        self.gap_mm = 1.5            # clear space around a tag (paper mm)
+        self.gap_mm = 0.8            # clear space around a tag (paper mm)
         self.per_segment = False     # True = tag every segment, not per run
         self.leaders = True          # allow leader positions further away
         self.follow_pipe = True      # rotate tags with the pipe direction
+        self.stack = True            # stacked column for parallel racks
 
 
 # --------------------------------------------------------------------------
@@ -234,6 +246,32 @@ class Obstacles(object):
                     if d < it[3]:
                         total += 1.0 + (it[3] - d) / max(it[3], 1e-9)
         return total
+
+    def leader_hits(self, a, b):
+        """Number of boxes (tags, text, fittings) the leader a-b crosses.
+        Pipes are ignored: leaders may cross pipes."""
+        box = (min(a[0], b[0]), min(a[1], b[1]),
+               max(a[0], b[0]), max(a[1], b[1]))
+        seen = set()
+        hits = 0
+        for key in self._cells(box):
+            for idx in self.grid.get(key, ()):
+                if idx in seen:
+                    continue
+                seen.add(idx)
+                it = self.items[idx]
+                if it[0] == "box" and _seg_hits_box(a, b, it[1]):
+                    hits += 1
+        return hits
+
+
+def segs_cross(a, b, c, d):
+    """Proper crossing of segments a-b and c-d (touching ends don't count)."""
+    def orient(p, q, r):
+        return (q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])
+    o1, o2 = orient(a, b, c), orient(a, b, d)
+    o3, o4 = orient(c, d, a), orient(c, d, b)
+    return o1 * o2 < 0 and o3 * o4 < 0
 
 
 # --------------------------------------------------------------------------
@@ -446,6 +484,15 @@ def build_runs(segments, per_segment=False):
 
 # --------------------------------------------------------------------------
 # Placing
+#
+# Map-labelling approach (Christensen, Marks & Shieber; van Kreveld et al.):
+#   1. create every tag and measure its TRUE size (see measure_tags);
+#   2. generate candidate spots per tag: slider positions beside the pipe,
+#      spots further out with a leader, and stacked-column slots for racks
+#      of parallel pipes;
+#   3. choose one candidate per tag for ALL tags together: greedy start,
+#      then simulated annealing on (overlaps x weight + preference);
+#   4. apply the chosen spots, regenerate once, check.
 # --------------------------------------------------------------------------
 class Placed(object):
     OK = "ok"
@@ -460,9 +507,108 @@ class Placed(object):
         self.tag = tag
         self.run_len = run_len
         self.leader = False
+        self.kind = None          # "beside" / "leader" / "stack"
         self.box = None
 
 
+class Cand(object):
+    """One possible spot for one tag (all in view coordinates)."""
+    __slots__ = ("box", "t", "anchor", "elbow", "segs", "pref", "kind",
+                 "variant", "fixed", "ext")
+
+    def __init__(self, box, t, anchor, pref, kind, segs=(), elbow=None,
+                 variant=None):
+        self.box = box            # tag box (u0, v0, u1, v1)
+        self.t = t                # leader end / anchor: fraction along vis
+        self.anchor = anchor      # anchor point (u, v) on the pipe
+        self.elbow = elbow        # leader elbow (u, v) or None
+        self.segs = tuple(segs)   # leader segments [((u, v), (u, v))]
+        self.pref = pref
+        self.kind = kind
+        self.variant = variant    # (rack id, variant id) for stack slots
+        self.fixed = 0.0          # cost against existing things
+        self.ext = None           # bbox of box + leader segs
+
+    @property
+    def leader(self):
+        return bool(self.segs)
+
+
+class Label(object):
+    """A tag being placed: its run, its measured size and its candidates."""
+
+    def __init__(self, run, tag_type_id):
+        self.run = run
+        self.seg = run[0]
+        self.tag_type_id = tag_type_id
+        self.tag = None
+        self.rel = None           # tag box relative to its head point
+        self.cands = []
+        self.choice = 0
+        self.rack = None
+        self.d = (1.0, 0.0)       # pipe direction in the view (oriented)
+        self.n = (0.0, 1.0)       # normal: "above" / "left"
+        self.ext_d = 0.0          # tag extent along the pipe
+        self.ext_n = 0.0          # tag extent across the pipe
+        self.error = None
+
+    @property
+    def cand(self):
+        return self.cands[self.choice]
+
+
+def pipe_frame(seg):
+    """(d, n): pipe direction pointing right (or up), normal pointing up
+    (or left)."""
+    d = seg.direction()
+    if d[0] < -1e-9 or (abs(d[0]) <= 1e-9 and d[1] < 0):
+        d = (-d[0], -d[1])
+    return d, (-d[1], d[0])
+
+
+def _dot(a, b):
+    return a[0] * b[0] + a[1] * b[1]
+
+
+def _uv(along, across, d, n):
+    return (along * d[0] + across * n[0], along * d[1] + across * n[1])
+
+
+def _box_at(rel, center):
+    cx = 0.5 * (rel[0] + rel[2])
+    cy = 0.5 * (rel[1] + rel[3])
+    return shift(rel, center[0] - cx, center[1] - cy)
+
+
+def _extent(box, segs, m):
+    u0, v0, u1, v1 = box
+    for a, b in segs:
+        u0 = min(u0, a[0], b[0])
+        v0 = min(v0, a[1], b[1])
+        u1 = max(u1, a[0], b[0])
+        v1 = max(v1, a[1], b[1])
+    return (u0 - m, v0 - m, u1 + m, v1 + m)
+
+
+def _t_of(seg, along, d):
+    """Fraction along seg.vis of the point whose along-pipe coordinate is
+    `along`, or None if it falls outside the visible part."""
+    s0 = _dot(seg.vis[0], d)
+    s1 = _dot(seg.vis[1], d)
+    if abs(s1 - s0) < 1e-12:
+        return None
+    t = (along - s0) / (s1 - s0)
+    if t < 0.02 or t > 0.98:
+        return None
+    return t
+
+
+def _vis_uv(seg, t):
+    (a, b) = seg.vis
+    return (a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1]))
+
+
+# ---- 1. create + measure -----------------------------------------------------
 def _create_tag(doc, view, seg, tag_type_id, head, follow_pipe):
     ref = DB.Reference(seg.pipe)
     orient = (DB.TagOrientation.AnyModelDirection if follow_pipe
@@ -478,113 +624,562 @@ def _create_tag(doc, view, seg, tag_type_id, head, follow_pipe):
                                         head)
 
 
-def _candidates(seg, rel, frame, opts):
-    """Yield (t, du, dv, leader) offsets of the tag box centre from the pipe
-    point at fraction t, best first. rel = tag box relative to its head."""
-    w = rel[2] - rel[0]
-    h = rel[3] - rel[1]
-    d = seg.direction()
-    n = (-d[1], d[0])                      # pipe normal in the view
-    if n[1] < 0 or (abs(n[1]) < 1e-9 and n[0] < 0):
-        n = (-n[0], -n[1])                 # "above" first
-    gap = frame.paper(opts.gap_mm)
-    # half extent of the tag box measured along the normal
-    half_n = 0.5 * (abs(n[0]) * w + abs(n[1]) * h)
-    base = seg.half + gap + half_n
-    for t in ALONG:
-        for side in (1, -1):
-            yield t, side * n[0] * base, side * n[1] * base, False
-    if opts.leaders:
-        tag_h = min(w, h)
-        for step in LEADER_STEPS:
-            off = base + step * tag_h + gap
-            for t in ALONG[:3]:
-                for side in (1, -1):
-                    yield t, side * n[0] * off, side * n[1] * off, True
-
-
-def _set_leader(tag, seg, end_point):
-    tag.HasLeader = True
-    try:
-        tag.LeaderEndCondition = DB.LeaderEndCondition.Free
-        tag.SetLeaderEnd(DB.Reference(seg.pipe), end_point)
-    except Exception:
+def create_tags(doc, view, labels, opts):
+    for lb in labels:
+        _, pt = lb.seg.point_at(0.5)
         try:
-            tag.LeaderEndCondition = DB.LeaderEndCondition.Attached
+            lb.tag = _create_tag(doc, view, lb.seg, lb.tag_type_id, pt,
+                                 opts.follow_pipe)
+        except Exception as ex:
+            lb.error = _msg(ex)
+
+
+def _collapse_leader(tag, seg, pt):
+    """Leader end = elbow = head = pt. Revit's tag box also covers the
+    (even hidden) leader up to the tagged element, so this is the only way
+    to read the size of the tag itself."""
+    ref = DB.Reference(seg.pipe)
+    try:
+        tag.HasLeader = True
+        tag.LeaderEndCondition = DB.LeaderEndCondition.Free
+        tag.SetLeaderEnd(ref, pt)
+        try:
+            tag.SetLeaderElbow(ref, pt)
+        except Exception:
+            pass
+    except Exception:
+        pass
+    tag.TagHeadPosition = pt
+
+
+def measure_tags(doc, view, frame, labels):
+    """Fill lb.rel (true tag box relative to its head) for every label."""
+    live = [lb for lb in labels if lb.tag is not None]
+    for lb in live:
+        _, pt = lb.seg.point_at(0.5)
+        _collapse_leader(lb.tag, lb.seg, pt)
+    doc.Regenerate()
+    retry = []
+    for lb in live:
+        if not _read_rel(view, frame, lb):
+            retry.append(lb)
+    if retry:
+        doc.Regenerate()
+        for lb in retry:
+            if not _read_rel(view, frame, lb):
+                # Unknown size: assume a 25 x 3.5 mm (paper) tag.
+                w, h = frame.paper(25.0), frame.paper(3.5)
+                lb.rel = (-0.5 * w, -0.5 * h, 0.5 * w, 0.5 * h)
+    for lb in live:
+        try:
+            lb.tag.HasLeader = False
         except Exception:
             pass
 
 
-def place_run(doc, view, frame, run, tag_type_id, obstacles, opts):
-    """Tag one run. Returns a Placed."""
-    seg = run[0]
-    start_uv, start_pt = seg.point_at(0.5)
-    tag = _create_tag(doc, view, seg, tag_type_id, start_pt,
-                      opts.follow_pipe)
+def _read_rel(view, frame, lb):
+    box = frame.box(lb.tag.get_BoundingBox(view))
+    if box is None or box[2] - box[0] <= 0:
+        return False
+    head = frame.uv(lb.tag.TagHeadPosition)
+    lb.rel = shift(box, -head[0], -head[1])
+    return True
+
+
+# ---- 2. candidates -------------------------------------------------------------
+def beside_candidates(lb, gap, leaders):
+    """Slider positions just beside the pipe, then further out with a
+    leader. Tags never sit on their own pipe."""
+    seg = lb.seg
+    d, n = lb.d, lb.n
+    out = []
+    near = seg.half + gap + 0.5 * lb.ext_n
+    for t in ALONG:
+        a = _vis_uv(seg, t)
+        for side in (1, -1):
+            c = (a[0] + side * n[0] * near, a[1] + side * n[1] * near)
+            pref = PREF_ALONG * abs(t - 0.5) * 2 + (PREF_BELOW if side < 0
+                                                   else 0.0)
+            out.append(Cand(_box_at(lb.rel, c), t, a, pref, "beside"))
+    if leaders:
+        for step in LEADER_STEPS:
+            off = near + step * lb.ext_n
+            for t in ALONG[:5]:
+                a = _vis_uv(seg, t)
+                for side in (1, -1):
+                    c = (a[0] + side * n[0] * off, a[1] + side * n[1] * off)
+                    edge = (c[0] - side * n[0] * 0.5 * lb.ext_n,
+                            c[1] - side * n[1] * 0.5 * lb.ext_n)
+                    pref = (PREF_LEADER + step +
+                            PREF_ALONG * abs(t - 0.5) * 2 +
+                            (PREF_BELOW if side < 0 else 0.0))
+                    out.append(Cand(_box_at(lb.rel, c), t, a, pref,
+                                    "leader", segs=[(a, edge)]))
+    return out
+
+
+def find_racks(labels, gap):
+    """Union parallel, close, side-by-side pipes into racks.
+    Returns [[label index]] with 2+ members."""
+    parent = list(range(len(labels)))
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    info = []
+    for lb in labels:
+        d, n = lb.d, lb.n
+        s = sorted((_dot(lb.seg.vis[0], d), _dot(lb.seg.vis[1], d)))
+        p = _dot(_vis_uv(lb.seg, 0.5), n)
+        info.append((d, n, s, p))
+
+    for i in range(len(labels)):
+        di, ni, si, pi = info[i]
+        for j in range(i + 1, len(labels)):
+            dj = info[j][0]
+            if abs(di[0] * dj[1] - di[1] * dj[0]) > 0.035:     # ~2 deg
+                continue
+            sj = sorted((_dot(labels[j].seg.vis[0], di),
+                         _dot(labels[j].seg.vis[1], di)))
+            if min(si[1], sj[1]) - max(si[0], sj[0]) <= 0:
+                continue
+            pj = _dot(_vis_uv(labels[j].seg, 0.5), ni)
+            reach = (labels[i].seg.half + labels[j].seg.half +
+                     2.0 * max(labels[i].ext_n, labels[j].ext_n) + 2 * gap)
+            if abs(pi - pj) < reach:
+                parent[root(i)] = root(j)
+
+    groups = {}
+    for i in range(len(labels)):
+        groups.setdefault(root(i), []).append(i)
+    return [g for g in groups.values() if len(g) >= 2]
+
+
+def stack_candidates(labels, rack, rack_id, frame, gap):
+    """Slots of a stacked column beside the rack, one per tag, with
+    staircase leaders that never cross each other:
+
+        pipe 3 ------+                 [tag 3]
+        pipe 2 ----+ |  .....   +----- [tag 2]  (column outside the rack)
+        pipe 1 --+ | |          ...
+    The pipe nearest the column gets the nearest slot and the anchor
+    nearest the tags."""
+    d, n = labels[rack[0]].d, labels[rack[0]].n
+    spans, ps = {}, {}
+    for i in rack:
+        seg = labels[i].seg
+        spans[i] = sorted((_dot(seg.vis[0], d), _dot(seg.vis[1], d)))
+        ps[i] = _dot(_vis_uv(seg, 0.5), n)
+    step = frame.paper(2.0)
+    lo = max(s[0] for s in spans.values())
+    hi = min(s[1] for s in spans.values())
+    if hi - lo < step * (len(rack) + 1):
+        lo = min(s[0] for s in spans.values())
+        hi = max(s[1] for s in spans.values())
+
+    out = {}
+    vid = 0
+    for sigma in (1, -1):
+        order = sorted(rack, key=lambda i: -sigma * ps[i])
+        edge = max(sigma * ps[i] + labels[i].seg.half for i in rack)
+        for tau in (1, -1):
+            for f in (0.5, 0.25, 0.75):
+                s_c = lo + f * (hi - lo)
+                x0 = s_c + tau * step
+                level = edge + gap
+                for k, i in enumerate(order):
+                    lb = labels[i]
+                    q = level + 0.5 * lb.ext_n
+                    level += lb.ext_n + gap
+                    a_k = s_c - tau * k * step
+                    t = _t_of(lb.seg, a_k, d)
+                    if t is None:
+                        continue
+                    anchor = _vis_uv(lb.seg, t)
+                    p_anchor = _dot(anchor, n)
+                    elbow = _uv(a_k, sigma * q, d, n)
+                    attach = _uv(x0, sigma * q, d, n)
+                    center = _uv(x0 + tau * 0.5 * lb.ext_d, sigma * q, d, n)
+                    anchor = _uv(a_k, p_anchor, d, n)
+                    pref = (PREF_STACK + 0.3 * abs(f - 0.5) * 2 +
+                            (0.05 if tau < 0 else 0.0) +
+                            (0.05 if sigma < 0 else 0.0))
+                    out.setdefault(i, []).append(
+                        Cand(_box_at(lb.rel, center), t, anchor, pref,
+                             "stack", segs=[(anchor, elbow), (elbow, attach)],
+                             elbow=elbow, variant=(rack_id, vid)))
+                vid += 1
+    return out
+
+
+def build_candidates(labels, frame, obstacles, opts):
+    gap = frame.paper(opts.gap_mm)
+    m_fixed = 0.45 * gap
+    for lb in labels:
+        lb.d, lb.n = pipe_frame(lb.seg)
+        w = lb.rel[2] - lb.rel[0]
+        h = lb.rel[3] - lb.rel[1]
+        lb.ext_d = abs(lb.d[0]) * w + abs(lb.d[1]) * h
+        lb.ext_n = abs(lb.n[0]) * w + abs(lb.n[1]) * h
+        lb.cands = beside_candidates(lb, gap, opts.leaders)
+
+    racks = find_racks(labels, gap) if opts.stack else []
+    for rid, rack in enumerate(racks):
+        for i, cands in stack_candidates(labels, rack, rid, frame,
+                                         gap).items():
+            labels[i].cands.extend(cands)
+            labels[i].rack = rid
+
+    for lb in labels:
+        for c in lb.cands:
+            fixed = W_FIXED * obstacles.cost(grow(c.box, m_fixed))
+            for a, b in c.segs:
+                fixed += W_FIXED * obstacles.leader_hits(a, b)
+            if frame.crop is not None and not inside(c.box, frame.crop):
+                fixed += W_CROP
+            c.fixed = fixed
+            c.ext = _extent(c.box, c.segs, gap)
+    return racks
+
+
+# ---- 3. choose: greedy + simulated annealing --------------------------------
+def conflicts(ci, cj, m):
+    """True when two candidates of different tags clash."""
+    if box_overlap(grow(ci.box, m), cj.box) > 0:
+        return True
+    for a, b in ci.segs:
+        if _seg_hits_box(a, b, cj.box):
+            return True
+    for a, b in cj.segs:
+        if _seg_hits_box(a, b, ci.box):
+            return True
+    for a, b in ci.segs:
+        for c, d in cj.segs:
+            if segs_cross(a, b, c, d):
+                return True
+    return False
+
+
+class Solver(object):
+    """Keeps the current choice of every label in a grid so the change in
+    cost of moving one label is cheap to evaluate."""
+
+    def __init__(self, labels, cell, margin, seed=7):
+        self.labels = labels
+        self.cell = max(cell, 1e-3)
+        self.m = margin
+        self.grid = {}
+        self.placed = [False] * len(labels)
+        self.conf = [0] * len(labels)
+        self.bad = set()          # labels that clash with at least one other
+        self.rng = random.Random(seed)
+
+    def _cells(self, box):
+        c = self.cell
+        for i in range(int(math.floor(box[0] / c)),
+                       int(math.floor(box[2] / c)) + 1):
+            for j in range(int(math.floor(box[1] / c)),
+                           int(math.floor(box[3] / c)) + 1):
+                yield (i, j)
+
+    def _put(self, i):
+        for key in self._cells(self.labels[i].cand.ext):
+            self.grid.setdefault(key, set()).add(i)
+        self.placed[i] = True
+
+    def _take(self, i):
+        for key in self._cells(self.labels[i].cand.ext):
+            cell = self.grid.get(key)
+            if cell is not None:
+                cell.discard(i)
+        self.placed[i] = False
+
+    def clashes(self, i, c):
+        """Placed labels (other than i) that clash with candidate c."""
+        near = set()
+        for key in self._cells(c.ext):
+            near.update(self.grid.get(key, ()))
+        near.discard(i)
+        return [j for j in near
+                if conflicts(c, self.labels[j].cand, self.m)]
+
+    def own_cost(self, c):
+        return c.fixed + c.pref
+
+    def _set_conf(self, j, val):
+        self.conf[j] = val
+        if val > 0:
+            self.bad.add(j)
+        else:
+            self.bad.discard(j)
+
+    def move(self, i, k):
+        """Move placed label i to candidate k. Returns the change in total
+        cost."""
+        lb = self.labels[i]
+        old = lb.cand
+        old_cl = self.clashes(i, old)
+        self._take(i)
+        lb.choice = k
+        new = lb.cand
+        new_cl = self.clashes(i, new)
+        for j in old_cl:
+            self._set_conf(j, self.conf[j] - 1)
+        for j in new_cl:
+            self._set_conf(j, self.conf[j] + 1)
+        self._set_conf(i, len(new_cl))
+        self._put(i)
+        return (self.own_cost(new) - self.own_cost(old) +
+                W_OVERLAP * (len(new_cl) - len(old_cl)))
+
+    def total_overlaps(self):
+        return sum(self.conf) // 2
+
+    # -- greedy start ------------------------------------------------------
+    def greedy(self):
+        order = sorted(
+            range(len(self.labels)),
+            key=lambda i: (len([c for c in self.labels[i].cands
+                                if c.fixed == 0]),
+                           -self.labels[i].seg.length))
+        for i in order:
+            lb = self.labels[i]
+            best, best_k = None, 0
+            for k, c in enumerate(lb.cands):
+                score = self.own_cost(c)
+                if best is not None and score >= best:
+                    continue
+                score += W_OVERLAP * len(self.clashes(i, c))
+                if best is None or score < best:
+                    best, best_k = score, k
+            lb.choice = best_k
+            new_cl = self.clashes(i, lb.cand)
+            for j in new_cl:
+                self._set_conf(j, self.conf[j] + 1)
+            self._set_conf(i, len(new_cl))
+            self._put(i)
+
+    # -- annealing ------------------------------------------------------------
+    def anneal(self, stages=30, t0=6.0, cool=0.85, cancelled=None):
+        n = len(self.labels)
+        if n == 0:
+            return
+        best = [lb.choice for lb in self.labels]
+        cur = best_cost = self.score()
+        temp = t0
+        for stage in range(stages):
+            if cancelled is not None and cancelled():
+                break
+            moves = max(30, 6 * n)
+            for _ in range(moves):
+                if self.bad and self.rng.random() < 0.9:
+                    i = self.rng.choice(list(self.bad))
+                else:
+                    i = self.rng.randrange(n)
+                lb = self.labels[i]
+                if len(lb.cands) < 2:
+                    continue
+                if lb.rack is not None and self.rng.random() < 0.3:
+                    delta, undo = self._group_move(i)
+                else:
+                    k_old = lb.choice
+                    k = self.rng.randrange(len(lb.cands) - 1)
+                    if k >= k_old:
+                        k += 1
+                    delta = self.move(i, k)
+                    undo = [(i, k_old)]
+                if delta <= 0 or self.rng.random() < math.exp(-delta / temp):
+                    cur += delta
+                    if cur < best_cost - 1e-9:
+                        best_cost = cur
+                        best = [x.choice for x in self.labels]
+                else:
+                    for j, k_back in reversed(undo):
+                        self.move(j, k_back)
+            if self.total_overlaps() == 0 and temp < 0.3:
+                break
+            temp *= cool
+        self.restore(best)
+
+    def _group_move(self, i):
+        """Move every label of i's rack to the same stacked-column variant."""
+        lb = self.labels[i]
+        variants = [c.variant for c in lb.cands if c.variant is not None]
+        if not variants:
+            return 0.0, []
+        var = self.rng.choice(variants)
+        delta, undo = 0.0, []
+        for j, other in enumerate(self.labels):
+            if other.rack != lb.rack:
+                continue
+            for k, c in enumerate(other.cands):
+                if c.variant == var and k != other.choice:
+                    undo.append((j, other.choice))
+                    delta += self.move(j, k)
+                    break
+        return delta, undo
+
+    def tidy_racks(self):
+        """A crowded rack reads best as ONE column. For every rack where at
+        least one tag could not sit beside its pipe, try putting all
+        its tags in the same stacked variant and keep the best one, as long
+        as it adds no overlaps (the extra "stack" preference is forgiven)."""
+        racks = {}
+        for i, lb in enumerate(self.labels):
+            if lb.rack is not None:
+                racks.setdefault(lb.rack, []).append(i)
+        for rid, members in racks.items():
+            if all(self.labels[i].cand.kind == "beside" and
+                   self.conf[i] == 0 for i in members):
+                continue                  # fits beside: leave it alone
+            variants = []
+            for c in self.labels[members[0]].cands:
+                if c.variant is not None and c.variant not in variants:
+                    variants.append(c.variant)
+            start = [self.labels[i].choice for i in members]
+            base_over = self.total_overlaps()
+            best = None
+            for var in variants:
+                delta, moved = 0.0, 0
+                for i in members:
+                    lb = self.labels[i]
+                    for k, c in enumerate(lb.cands):
+                        if c.variant == var:
+                            if lb.cand.kind != "stack":
+                                moved += 1
+                            if k != lb.choice:
+                                delta += self.move(i, k)
+                            break
+                ok = self.total_overlaps() <= base_over
+                gain = delta - moved * (PREF_STACK + 0.5)
+                if ok and gain < 0 and (best is None or gain < best[0]):
+                    best = (gain, [self.labels[i].choice for i in members])
+                for i, k in zip(members, start):
+                    if self.labels[i].choice != k:
+                        self.move(i, k)
+            if best is not None:
+                for i, k in zip(members, best[1]):
+                    if self.labels[i].choice != k:
+                        self.move(i, k)
+
+    def score(self):
+        return (sum(self.own_cost(lb.cand) for lb in self.labels) +
+                W_OVERLAP * self.total_overlaps())
+
+    def restore(self, choices):
+        for i, k in enumerate(choices):
+            if self.labels[i].choice != k:
+                self.move(i, k)
+
+
+def solve(labels, frame, opts, cancelled=None):
+    gap = frame.paper(opts.gap_mm)
+    solver = Solver(labels, frame.paper(15.0), 0.9 * gap)
+    solver.greedy()
+    if solver.total_overlaps() or any(lb.cand.kind != "beside"
+                                      for lb in labels):
+        solver.anneal(cancelled=cancelled)
+    solver.tidy_racks()
+    return solver
+
+
+# ---- 4. apply --------------------------------------------------------------------
+def apply_choice(frame, lb):
+    """Move the Revit tag to the chosen candidate."""
+    c = lb.cand
+    tag = lb.tag
+    uv, pt = lb.seg.point_at(c.t)
+    ref = DB.Reference(lb.seg.pipe)
+    head_u = c.box[0] - lb.rel[0]
+    head_v = c.box[1] - lb.rel[1]
+    head = frame.to_model(pt, head_u - uv[0], head_v - uv[1])
+    if c.leader:
+        tag.HasLeader = True
+        tag.LeaderEndCondition = DB.LeaderEndCondition.Free
+        tag.SetLeaderEnd(ref, pt)
+        tag.TagHeadPosition = head
+        if c.elbow is not None:
+            elbow = frame.to_model(pt, c.elbow[0] - uv[0],
+                                   c.elbow[1] - uv[1])
+            try:
+                tag.SetLeaderElbow(ref, elbow)
+            except Exception:
+                pass
+    else:
+        tag.HasLeader = False
+        tag.TagHeadPosition = head
+
+
+def place_all(doc, view, frame, todo, obstacles, opts, progress=None,
+              cancelled=None):
+    """todo: [(run, tag type id)]. Returns [Placed]."""
+    def step(i, msg):
+        if progress is not None:
+            progress(i, msg)
+
+    labels = [Label(run, tid) for run, tid in todo]
+    step(1, u"Creating tags")
+    create_tags(doc, view, labels, opts)
+    results = [Placed(lb.seg, Placed.ERROR, lb.error, None, len(lb.run))
+               for lb in labels if lb.tag is None]
+    labels = [lb for lb in labels if lb.tag is not None]
+
+    step(2, u"Measuring tags")
+    measure_tags(doc, view, frame, labels)
+
+    step(3, u"Finding spots")
+    build_candidates(labels, frame, obstacles, opts)
+
+    step(4, u"Arranging tags")
+    solver = solve(labels, frame, opts, cancelled)
+
+    step(5, u"Moving tags")
+    planned = []
+    for idx, lb in enumerate(labels):
+        res = Placed(lb.seg, Placed.OK, u"", lb.tag, len(lb.run))
+        res.kind = lb.cand.kind
+        res.leader = lb.cand.leader
+        res.box = lb.cand.box
+        try:
+            apply_choice(frame, lb)
+        except Exception as ex:
+            res.status = Placed.OVERLAP
+            res.detail = u"could not set the leader: {}".format(_msg(ex))
+        if solver.conf[idx] > 0:
+            res.status = Placed.OVERLAP
+            res.detail = u"no clear spot - overlaps another new tag"
+        elif lb.cand.fixed >= W_CROP:
+            res.status = Placed.OVERLAP
+            res.detail = u"no room inside the crop region"
+        elif lb.cand.fixed > 0:
+            res.status = Placed.OVERLAP
+            res.detail = u"no clear spot - touches an existing tag or pipe"
+        results.append(res)
+        planned.append((lb, res))
     doc.Regenerate()
-    head_uv = frame.uv(tag.TagHeadPosition)
-    box = frame.box(tag.get_BoundingBox(view))
-    if box is None:
-        res = Placed(seg, Placed.OK, u"tag has no size in this view", tag,
-                     len(run))
-        return res
-    rel = shift(box, -head_uv[0], -head_uv[1])
-    rel_cx = 0.5 * (rel[0] + rel[2])
-    rel_cy = 0.5 * (rel[1] + rel[3])
-    margin = frame.paper(opts.gap_mm) * 0.5
 
-    best = None
-    for t, du, dv, leader in _candidates(seg, rel, frame, opts):
-        uv, pt = seg.point_at(t)
-        cx, cy = uv[0] + du, uv[1] + dv
-        cand = shift(rel, cx - rel_cx, cy - rel_cy)
-        c = obstacles.cost(grow(cand, margin))
-        if frame.crop is not None and not inside(cand, frame.crop):
-            c += HUGE
-        if best is None or c < best[0]:
-            best = (c, t, du, dv, leader, cand, pt, uv)
-        if c == 0:
-            break
-
-    c, t, du, dv, leader, cand, pt, uv = best
-    if leader:
-        _set_leader(tag, seg, pt)
-    head_u = cand[0] - rel[0]
-    head_v = cand[1] - rel[1]
-    tag.TagHeadPosition = frame.to_model(pt, head_u - uv[0], head_v - uv[1])
-
-    status = Placed.OK if c == 0 else Placed.OVERLAP
-    detail = u""
-    if c >= HUGE:
-        detail = u"no room inside the crop region"
-    elif c > 0:
-        detail = u"no clear spot found - placed where it overlaps least"
-    res = Placed(seg, status, detail, tag, len(run))
-    res.leader = leader
-    res.box = cand
-    obstacles.add_box(cand, tag.Id)
-    return res
-
-
-def final_overlaps(view, frame, placed, other_boxes):
-    """Re-measure the new tags after the last regenerate. Returns the set of
-    tag id ints that still touch another tag or text note."""
-    boxes = []
-    for p in placed:
-        if p.tag is None:
+    # Revit can still shift a tag (e.g. on sloped/diagonal pipes): compare
+    # the head with the planned one. (Not the box: Revit's box for a tag
+    # also covers its hidden leader, see measure_tags.)
+    tol = frame.paper(1.0)
+    for lb, res in planned:
+        if res.status != Placed.OK:
             continue
-        b = frame.box(p.tag.get_BoundingBox(view))
-        if b is not None:
-            boxes.append((eid_int(p.tag.Id), b))
-    bad = set()
-    for i in range(len(boxes)):
-        ia, ba = boxes[i]
-        for j in range(i + 1, len(boxes)):
-            ib, bb = boxes[j]
-            if box_overlap(ba, bb) > 0:
-                bad.add(ia)
-                bad.add(ib)
-        for ob in other_boxes:
-            if box_overlap(ba, ob) > 0:
-                bad.add(ia)
-    return bad
+        try:
+            real = frame.uv(lb.tag.TagHeadPosition)
+        except Exception:
+            continue
+        want = (lb.cand.box[0] - lb.rel[0], lb.cand.box[1] - lb.rel[1])
+        if abs(real[0] - want[0]) > tol or abs(real[1] - want[1]) > tol:
+            res.status = Placed.OVERLAP
+            res.detail = u"Revit moved the tag off its planned spot - check"
+    return results
+
+
+def _msg(ex):
+    msg = getattr(ex, "Message", None) or u"{}".format(ex)
+    msg = msg.strip().splitlines()
+    return msg[0] if msg else u"error"

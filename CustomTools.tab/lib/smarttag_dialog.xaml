@@ -95,6 +95,8 @@
                               Content="Use a leader when there is no room"/>
                     <CheckBox x:Name="FollowCheck" Margin="0,0,16,4"
                               Content="Rotate tags with the pipe"/>
+                    <CheckBox x:Name="StackCheck" Margin="0,0,16,4"
+                              Content="Stack tags in a column for tight parallel pipes"/>
                 </WrapPanel>
             </StackPanel>
         </Border>
