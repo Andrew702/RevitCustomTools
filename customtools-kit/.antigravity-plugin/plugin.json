@@ -1,7 +1,0 @@
-{
-  "name": "customtools-kit",
-  "displayName": "CustomTools Kit",
-  "version": "1.0.0",
-  "description": "Skills, reviewer agent, edit hook and Revit MCP bridge for the CustomTools pyRevit extension. Shared with Claude Code.",
-  "author": { "name": "Andrew Hany" }
-}

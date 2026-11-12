@@ -1,8 +1,0 @@
-{
-  "name": "customtools-local",
-  "description": "Project-local marketplace: loads the shared customtools-kit plugin in place.",
-  "owner": { "name": "Andrew Hany" },
-  "plugins": [
-    { "name": "customtools-kit", "source": "./customtools-kit" }
-  ]
-}
