@@ -62,6 +62,8 @@ def save_settings(mapping, opts):
         "per_segment": opts.per_segment,
         "leaders": opts.leaders,
         "follow_pipe": opts.follow_pipe,
+        "stack": opts.stack,
+        "version": 2,
     }
     try:
         text = json.dumps(data, indent=2, ensure_ascii=False)
@@ -73,12 +75,15 @@ def save_settings(mapping, opts):
 
 def options_from(saved):
     o = core.Options()
-    for key in ("min_length_mm", "gap_mm"):
+    keys = ("min_length_mm", "gap_mm")
+    if saved.get("version", 1) < 2:
+        keys = ("min_length_mm",)    # v1 default gap (1.5 mm) was too wide
+    for key in keys:
         try:
             setattr(o, key, float(saved.get(key, getattr(o, key))))
         except (TypeError, ValueError):
             pass
-    for key in ("per_segment", "leaders", "follow_pipe"):
+    for key in ("per_segment", "leaders", "follow_pipe", "stack"):
         if key in saved:
             setattr(o, key, bool(saved[key]))
     return o
@@ -223,7 +228,7 @@ def run():
         except Exception:
             continue
         if s.length > 1e-6:
-            obstacles.add_seg(s.a, s.b, s.half + frame.paper(0.5))
+            obstacles.add_seg(s.a, s.b, s.half)
 
     # ---- 5. Tag -------------------------------------------------------------
     placed = []
@@ -235,21 +240,20 @@ def run():
     t = None
     try:
         t = mep.start_transaction(doc, TOOL, collector)
-        with forms.ProgressBar(title="Tagging {value} of {max_value}",
+        with forms.ProgressBar(title="Smart Tag: {value} of {max_value}",
                                cancellable=True) as pb:
-            for i, (run_, tid) in enumerate(todo):
-                if pb.cancelled:
-                    cancelled = True
-                    break
-                placed.append(_place_one(run_, tid, frame, obstacles, opts))
-                pb.update_progress(i + 1, len(todo))
-        doc.Regenerate()
-        bad = core.final_overlaps(view, frame, placed, anno)
-        for p in placed:
-            if (p.tag is not None and p.status == core.Placed.OK and
-                    mep.eid_int(p.tag.Id) in bad):
-                p.status = core.Placed.OVERLAP
-                p.detail = u"overlaps after Revit placed it - check"
+            def progress(i, msg):
+                try:
+                    pb.title = (u"Smart Tag: " + msg +
+                                u" ({value} of {max_value})")
+                except Exception:
+                    pass
+                pb.update_progress(i, 5)
+
+            placed = core.place_all(doc, view, frame, todo, obstacles, opts,
+                                    progress=progress,
+                                    cancelled=lambda: pb.cancelled)
+            cancelled = bool(pb.cancelled)
         for p in placed:
             p.tag_int = mep.eid_int(p.tag.Id) if p.tag is not None else None
         if t.Commit() != DB.TransactionStatus.Committed:
@@ -271,23 +275,6 @@ def run():
             collector, commit_errors)
 
 
-def _place_one(run_, tid, frame, obstacles, opts):
-    """Place one tag inside a SubTransaction so a failure only loses it."""
-    st = DB.SubTransaction(doc)
-    st.Start()
-    try:
-        res = core.place_run(doc, view, frame, run_, tid, obstacles, opts)
-        st.Commit()
-        return res
-    except Exception as ex:
-        if st.HasStarted() and not st.HasEnded():
-            st.RollBack()
-        msg = getattr(ex, "Message", None) or u"{}".format(ex)
-        return core.Placed(run_[0], core.Placed.ERROR,
-                           msg.strip().splitlines()[0] if msg else u"error",
-                           None, len(run_))
-
-
 def _pipe_text(output, seg):
     if seg is None:
         return u"-"
@@ -303,9 +290,9 @@ def _report(output, dry_run, cancelled, from_selection, placed, skipped,
         output.print_md(u"**Revit rejected the tags and nothing was kept:** "
                         u"{}".format(u"; ".join(commit_errors)))
     if cancelled:
-        output.print_md(u"**Cancelled** - the tags placed before cancelling "
-                        u"are {}.".format(u"listed below" if dry_run
-                                          else u"kept"))
+        output.print_md(u"**Stopped early** - every tag was placed, but the "
+                        u"arrangement was not fully optimised. Check the "
+                        u"list below.")
 
     ok = [p for p in placed if p.status == core.Placed.OK]
     over = [p for p in placed if p.status == core.Placed.OVERLAP]
@@ -314,11 +301,15 @@ def _report(output, dry_run, cancelled, from_selection, placed, skipped,
 
     output.print_md(
         u"**Scope:** {}  \n"
-        u"**Tagged:** {} &nbsp;|&nbsp; **With leader:** {} &nbsp;|&nbsp; "
+        u"**Tagged:** {} (beside the pipe: {}, with a leader: {}, "
+        u"stacked in a rack: {})  \n"
         u"**Need a check:** {} &nbsp;|&nbsp; **Skipped:** {} "
         u"&nbsp;|&nbsp; **Errors:** {}".format(
             u"selected pipes" if from_selection else u"all pipes in the view",
-            len(ok) + len(over), len([p for p in placed if p.leader]),
+            len(ok) + len(over),
+            len([p for p in placed if p.kind == "beside"]),
+            len([p for p in placed if p.kind == "leader"]),
+            len([p for p in placed if p.kind == "stack"]),
             len(over), len(skip), len(errs)))
 
     # Count per system
