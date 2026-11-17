@@ -59,6 +59,7 @@ class SmartTagDialog(forms.WPFWindow):
         self.LeaderCheck.IsChecked = opts.leaders
         self.FollowCheck.IsChecked = opts.follow_pipe
         self.StackCheck.IsChecked = opts.stack
+        self.ShortCheck.IsChecked = opts.skip_short
 
         total = sum(c for _, c in systems)
         self.StatusText.Text = u"{:,} pipes in {} system{}.".format(
@@ -112,5 +113,6 @@ class SmartTagDialog(forms.WPFWindow):
         o.leaders = bool(self.LeaderCheck.IsChecked)
         o.follow_pipe = bool(self.FollowCheck.IsChecked)
         o.stack = bool(self.StackCheck.IsChecked)
+        o.skip_short = bool(self.ShortCheck.IsChecked)
         self.result = {"map": mapping, "opts": o}
         self.Close()

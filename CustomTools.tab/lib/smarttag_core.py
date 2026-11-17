@@ -42,6 +42,8 @@ PREF_BELOW = 0.1          # below / left of the pipe instead of above
 PREF_ALONG = 0.6          # x |t - 0.5| * 2: away from the middle
 PREF_LEADER = 2.0         # + step: leader instead of beside the pipe
 PREF_STACK = 1.2          # stacked column in a rack
+PREF_OFFSET = 0.5         # beside the pipe instead of Revit's own spot
+AXIS_TOL = 0.035          # ~2 deg: pipe counts as horizontal / vertical
 
 
 class Options(object):
@@ -52,6 +54,7 @@ class Options(object):
         self.leaders = True          # allow leader positions further away
         self.follow_pipe = True      # rotate tags with the pipe direction
         self.stack = True            # stacked column for parallel racks
+        self.skip_short = True       # skip pipes shorter than their tag
 
 
 # --------------------------------------------------------------------------
@@ -514,7 +517,7 @@ class Placed(object):
 class Cand(object):
     """One possible spot for one tag (all in view coordinates)."""
     __slots__ = ("box", "t", "anchor", "elbow", "segs", "pref", "kind",
-                 "variant", "fixed", "ext")
+                 "variant", "fixed", "ext", "native")
 
     def __init__(self, box, t, anchor, pref, kind, segs=(), elbow=None,
                  variant=None):
@@ -528,6 +531,7 @@ class Cand(object):
         self.variant = variant    # (rack id, variant id) for stack slots
         self.fixed = 0.0          # cost against existing things
         self.ext = None           # bbox of box + leader segs
+        self.native = False       # Revit's own spot (origin on the pipe)
 
     @property
     def leader(self):
@@ -551,6 +555,7 @@ class Label(object):
         self.ext_d = 0.0          # tag extent along the pipe
         self.ext_n = 0.0          # tag extent across the pipe
         self.error = None
+        self.orient = None        # TagOrientation name actually used
 
     @property
     def cand(self):
@@ -609,29 +614,57 @@ def _vis_uv(seg, t):
 
 
 # ---- 1. create + measure -----------------------------------------------------
-def _create_tag(doc, view, seg, tag_type_id, head, follow_pipe):
+def orientation_for(direction, follow_pipe):
+    """Name of the TagOrientation for a pipe running `direction` (u, v) in
+    the view, like Revit's own tagging: along a horizontal pipe, rotated
+    (reading bottom-to-top) along a vertical one, model direction on a
+    diagonal."""
+    if not follow_pipe:
+        return "Horizontal"
+    if abs(direction[1]) < AXIS_TOL:
+        return "Horizontal"
+    if abs(direction[0]) < AXIS_TOL:
+        return "Vertical"
+    return "AnyModelDirection"
+
+
+def _create_tag(doc, view, seg, tag_type_id, head, name):
+    """Create the tag. Returns (tag, orientation name actually used)."""
     ref = DB.Reference(seg.pipe)
-    orient = (DB.TagOrientation.AnyModelDirection if follow_pipe
-              else DB.TagOrientation.Horizontal)
-    try:
-        return DB.IndependentTag.Create(doc, tag_type_id, view.Id, ref,
-                                        False, orient, head)
-    except Exception:
-        if not follow_pipe:
-            raise
-        return DB.IndependentTag.Create(doc, tag_type_id, view.Id, ref,
-                                        False, DB.TagOrientation.Horizontal,
-                                        head)
+    tries = [name] if name == "Horizontal" else [name, "Horizontal"]
+    last = None
+    for nm in tries:
+        orient = getattr(DB.TagOrientation, nm, None)
+        if orient is None:
+            continue
+        try:
+            tag = DB.IndependentTag.Create(doc, tag_type_id, view.Id, ref,
+                                           False, orient, head)
+        except Exception as ex:
+            last = ex
+            continue
+        try:
+            if tag.TagOrientation != orient:
+                tag.TagOrientation = orient
+        except Exception:
+            pass
+        return tag, nm
+    raise last or Exception("tag could not be created")
 
 
 def create_tags(doc, view, labels, opts):
     for lb in labels:
         _, pt = lb.seg.point_at(0.5)
+        want = orientation_for(lb.seg.direction(), opts.follow_pipe)
         try:
-            lb.tag = _create_tag(doc, view, lb.seg, lb.tag_type_id, pt,
-                                 opts.follow_pipe)
+            lb.tag, lb.orient = _create_tag(doc, view, lb.seg,
+                                            lb.tag_type_id, pt, want)
         except Exception as ex:
             lb.error = _msg(ex)
+            continue
+        if lb.orient != want:
+            lb.error = u"{} orientation refused - placed horizontal".format(
+                want)
 
 
 def _collapse_leader(tag, seg, pt):
@@ -687,19 +720,46 @@ def _read_rel(view, frame, lb):
 
 
 # ---- 2. candidates -------------------------------------------------------------
+def native_clear(rel, n, half):
+    """True when a tag whose head sits on the pipe centreline keeps its box
+    entirely off the pipe (rel = box relative to the head)."""
+    across = [rel[0] * n[0] + rel[1] * n[1], rel[0] * n[0] + rel[3] * n[1],
+              rel[2] * n[0] + rel[1] * n[1], rel[2] * n[0] + rel[3] * n[1]]
+    return min(across) >= half or max(across) <= -half
+
+
+def tag_extents(lb):
+    """Set lb.d / lb.n and the tag's extent along / across its pipe."""
+    lb.d, lb.n = pipe_frame(lb.seg)
+    w = lb.rel[2] - lb.rel[0]
+    h = lb.rel[3] - lb.rel[1]
+    lb.ext_d = abs(lb.d[0]) * w + abs(lb.d[1]) * h
+    lb.ext_n = abs(lb.n[0]) * w + abs(lb.n[1]) * h
+
+
 def beside_candidates(lb, gap, leaders):
     """Slider positions just beside the pipe, then further out with a
     leader. Tags never sit on their own pipe."""
     seg = lb.seg
     d, n = lb.d, lb.n
     out = []
+    # Revit's own spot: tag origin on the pipe centreline, label where the
+    # tag family puts it (e.g. just above the pipe). Only when that label
+    # clears the pipe; some families centre the label on the origin.
+    if native_clear(lb.rel, n, seg.half):
+        for t in ALONG:
+            a = _vis_uv(seg, t)
+            pref = PREF_ALONG * abs(t - 0.5) * 2
+            cand = Cand(shift(lb.rel, a[0], a[1]), t, a, pref, "beside")
+            cand.native = True
+            out.append(cand)
     near = seg.half + gap + 0.5 * lb.ext_n
     for t in ALONG:
         a = _vis_uv(seg, t)
         for side in (1, -1):
             c = (a[0] + side * n[0] * near, a[1] + side * n[1] * near)
-            pref = PREF_ALONG * abs(t - 0.5) * 2 + (PREF_BELOW if side < 0
-                                                   else 0.0)
+            pref = (PREF_OFFSET + PREF_ALONG * abs(t - 0.5) * 2 +
+                    (PREF_BELOW if side < 0 else 0.0))
             out.append(Cand(_box_at(lb.rel, c), t, a, pref, "beside"))
     if leaders:
         for step in LEADER_STEPS:
@@ -819,11 +879,7 @@ def build_candidates(labels, frame, obstacles, opts):
     gap = frame.paper(opts.gap_mm)
     m_fixed = 0.45 * gap
     for lb in labels:
-        lb.d, lb.n = pipe_frame(lb.seg)
-        w = lb.rel[2] - lb.rel[0]
-        h = lb.rel[3] - lb.rel[1]
-        lb.ext_d = abs(lb.d[0]) * w + abs(lb.d[1]) * h
-        lb.ext_n = abs(lb.n[0]) * w + abs(lb.n[1]) * h
+        tag_extents(lb)
         lb.cands = beside_candidates(lb, gap, opts.leaders)
 
     racks = find_racks(labels, gap) if opts.stack else []
@@ -835,7 +891,9 @@ def build_candidates(labels, frame, obstacles, opts):
 
     for lb in labels:
         for c in lb.cands:
-            fixed = W_FIXED * obstacles.cost(grow(c.box, m_fixed))
+            # The family's own offset from the pipe is trusted as is.
+            fixed = W_FIXED * obstacles.cost(
+                c.box if c.native else grow(c.box, m_fixed))
             for a, b in c.segs:
                 fixed += W_FIXED * obstacles.leader_hits(a, b)
             if frame.crop is not None and not inside(c.box, frame.crop):
@@ -1130,6 +1188,23 @@ def place_all(doc, view, frame, todo, obstacles, opts, progress=None,
     step(2, u"Measuring tags")
     measure_tags(doc, view, frame, labels)
 
+    if opts.skip_short:
+        gap = frame.paper(opts.gap_mm)
+        keep = []
+        for lb in labels:
+            tag_extents(lb)
+            if lb.seg.length < lb.ext_d + 2 * gap:
+                try:
+                    doc.Delete(lb.tag.Id)
+                except Exception:
+                    pass
+                results.append(Placed(lb.seg, Placed.SKIP,
+                                      u"pipe shorter than its tag", None,
+                                      len(lb.run)))
+            else:
+                keep.append(lb)
+        labels = keep
+
     step(3, u"Finding spots")
     build_candidates(labels, frame, obstacles, opts)
 
@@ -1140,6 +1215,8 @@ def place_all(doc, view, frame, todo, obstacles, opts, progress=None,
     planned = []
     for idx, lb in enumerate(labels):
         res = Placed(lb.seg, Placed.OK, u"", lb.tag, len(lb.run))
+        res.orient = lb.orient
+        res.note = lb.error           # e.g. orientation refused
         res.kind = lb.cand.kind
         res.leader = lb.cand.leader
         res.box = lb.cand.box

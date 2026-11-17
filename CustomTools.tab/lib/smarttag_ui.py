@@ -63,6 +63,7 @@ def save_settings(mapping, opts):
         "leaders": opts.leaders,
         "follow_pipe": opts.follow_pipe,
         "stack": opts.stack,
+        "skip_short": opts.skip_short,
         "version": 2,
     }
     try:
@@ -83,7 +84,8 @@ def options_from(saved):
             setattr(o, key, float(saved.get(key, getattr(o, key))))
         except (TypeError, ValueError):
             pass
-    for key in ("per_segment", "leaders", "follow_pipe", "stack"):
+    for key in ("per_segment", "leaders", "follow_pipe", "stack",
+                "skip_short"):
         if key in saved:
             setattr(o, key, bool(saved[key]))
     return o
@@ -254,6 +256,8 @@ def run():
                                     progress=progress,
                                     cancelled=lambda: pb.cancelled)
             cancelled = bool(pb.cancelled)
+        skipped += [p for p in placed if p.status == core.Placed.SKIP]
+        placed = [p for p in placed if p.status != core.Placed.SKIP]
         for p in placed:
             p.tag_int = mep.eid_int(p.tag.Id) if p.tag is not None else None
         if t.Commit() != DB.TransactionStatus.Committed:
@@ -321,6 +325,13 @@ def _report(output, dry_run, cancelled, from_selection, placed, skipped,
         output.print_table(
             sorted([[k, v] for k, v in per_sys.items()]),
             columns=["System", "Tags placed"], title="Tags per system")
+
+    refused = [p for p in placed if getattr(p, "note", None)]
+    if refused:
+        output.print_md(
+            u"*{} tag(s) could not be rotated with their pipe and were placed "
+            u"horizontal ({}). Check that the tag family allows it.*".format(
+                len(refused), refused[0].note))
 
     rows = []
     for p in over + errs:

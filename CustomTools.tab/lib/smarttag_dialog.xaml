@@ -97,6 +97,8 @@
                               Content="Rotate tags with the pipe"/>
                     <CheckBox x:Name="StackCheck" Margin="0,0,16,4"
                               Content="Stack tags in a column for tight parallel pipes"/>
+                    <CheckBox x:Name="ShortCheck" Margin="0,0,16,4"
+                              Content="Skip pipes shorter than their tag"/>
                 </WrapPanel>
             </StackPanel>
         </Border>
