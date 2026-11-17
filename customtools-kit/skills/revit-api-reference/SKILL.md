@@ -11,8 +11,7 @@ description: >-
 
 Generated from the installed RevitAPI.dll (via dll2llm) and RevitAPIUI.xml. Signatures are C#;
 call members by the same names from IronPython (`DB.MEPCurve.ConnectorManager`, `el.Id.Value`).
-Also read the "Known traps" in the revit-api-check skill. To confirm runtime behaviour, use
-`revit_exec` against the live model.
+Also read the "Known traps" in the revit-api-check skill.
 
 ## How to use this skill
 

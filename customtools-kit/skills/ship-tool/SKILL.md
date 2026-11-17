@@ -12,6 +12,5 @@ description: Finalize CustomTools changes - Revit-specific review, bundle/icon/p
    - `icon.png` and `icon.dark.png` exist;
    - `script.py` is thin;
    - new buttons are listed in `TOOLS` in `lib/customtools_palette.py`.
-4. If the bridge is up, run a quick `test-in-revit` skill pass for any changed lib functions that haven't been tested since the last edit.
-5. Commit with a message like `Add <Tool>: <what it does>` or `Fix <Tool>: <bug>`. Stage specific paths, never `git add -A` blindly. Don't push unless asked.
-6. Report the commit hash and anything the user still has to do by hand, such as replacing icons or restarting Revit for palette changes.
+4. Commit with a message like `Add <Tool>: <what it does>` or `Fix <Tool>: <bug>`. Stage specific paths, never `git add -A` blindly. Don't push unless asked.
+5. Report the commit hash and anything the user still has to do by hand, such as replacing icons or restarting Revit for palette changes.

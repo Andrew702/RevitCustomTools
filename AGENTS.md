@@ -8,7 +8,7 @@ pyRevit extension for **Revit 2025**, written by Andrew Hany. It mostly holds ME
   - no f-strings, `:=`, `nonlocal` or type hints;
   - use `"{}".format()`;
   - start every file with `# -*- coding: utf-8 -*-` and `from __future__ import print_function`.
-- `tools/` is CPython 3 developer tooling (the MCP server and hooks). It never runs inside Revit.
+- `tools/` is CPython 3 developer tooling (the edit hook and the API reference generator). It never runs inside Revit.
 - An edit hook (`tools/hooks/check_py.py`) checks every `.py` and `bundle.yaml` file you edit. Fix whatever it reports.
 
 ## Layout
@@ -18,7 +18,7 @@ pyRevit extension for **Revit 2025**, written by Andrew Hany. It mostly holds ME
   - Pattern: keep `script.py` thin (docstring plus `run()`) and put the logic in `lib/<tool>_core.py` or `<tool>_ui.py`.
 - `lib/`: extension-wide modules. Today that is the palette, `customtools_palette.py` + `.xaml`.
 - `startup.py`: starts the palette. Don't edit it unless asked.
-- `bridge/ClaudeBridge.extension/`: pyRevit Routes endpoints for the Revit MCP bridge. It is loaded as a separate extension.
+- `oldmcp server/`: the retired pyRevit Routes MCP bridge (server, `ClaudeBridge.extension`, its `test-in-revit` skill and Antigravity stub), kept for reference only. Nothing loads it.
 
 ## Palette registration (important)
 To show a new button in the palette, add a `(label, panel, button)` entry to `TOOLS` in `lib/customtools_palette.py`.
@@ -37,30 +37,32 @@ To show a new button in the palette, add a `(label, panel, button)` entry to `TO
 - Output goes to `script.get_output()`. Use `output.linkify(el.Id)` for clickable IDs.
 - Always pass a category or class filter to `FilteredElementCollector`.
 
-## Testing with the live model (MCP server `revit`)
-Requires Revit open, the pyRevit Routes Server turned on, and ClaudeBridge loaded. See [tools/revit_mcp/README.md](tools/revit_mcp/README.md) for how it works and how to set it up.
-- `revit_ping` checks the connection. `revit_selection` and `revit_get_elements` read the model.
-- `revit_exec` runs code in Revit inside a TransactionGroup that is **always rolled back**. Use it freely to try API calls and test lib functions on the current selection.
-- `revit_exec_commit` keeps the changes. Only use it after the user explicitly asks.
-- **pyRevit Reload is safe with the bridge** as long as `revit_ping` reports `io_safe: true`. If it reports `false`, Revit is running an old ClaudeBridge: restart Revit before reloading. See the README for why reloads used to crash Revit.
-  - Lib edits: run `import mepalign_core as core; reload(core)` inside `revit_exec`. This is the cheapest option.
-  - `script.py` edits: picked up on the next click.
-  - New buttons: call `pyrevit_reload`, or ask the user to click Reload. Either way, ask the user to save first.
-  - Palette changes or bridge changes: restart Revit. Reload doesn't pick them up.
+## Testing
+Tools are click-tested in Revit by the user:
+- `script.py` edits: picked up on the next click.
+- Lib edits and new buttons: the user clicks pyRevit Reload. Ask them to save first.
+- Palette changes: restart Revit. Reload doesn't pick them up.
+
+### Live model (optional): `aec-model-bridge` MCP server
+`.mcp.json` registers `aec-model-bridge`, enabled in `.claude/settings.json`. It is a separate install (venv outside this repo) and is not part of this extension.
+- Read-only tools (`revit_get_*`, `revit_list_*`, `revit_get_selection`, ...) run immediately and need Revit open.
+- Tools that change the model need an approved plan: call `plan_actions`, then stop and ask the user to approve it in the Revit panel or with `aec-model-bridge-approve`. You cannot approve it yourself. Only the user's go-ahead lets you call `execute_plan`. (If `revit_get_context` reports `server.dev_mode` true, write tools run directly.)
+- The bridge is limited to `C:\RevitProjects`. Lengths are in feet.
+- It does not reload pyRevit. The click-test steps above still apply to this extension's code.
+- The old pyRevit Routes bridge (`revit_exec`, `revit_ping`) is retired and lives in `oldmcp server/`.
 
 ## Workflow skills
 - `new-pyrevit-tool`: scaffold a new button.
 - `revit-api-check`: confirm an API member exists before using it.
 - `revit-api-reference`: offline Revit 2025 API reference (all DB and UI types and members). It is generated. Rebuild it with `python tools/gen_api_skill.py`, which needs `dotnet tool install --global dll2llm` and Revit 2025 installed.
-- `test-in-revit`: try a tool against the live model.
 - `ship-tool`: review, then commit.
 - The `revit-api-reviewer` agent reviews diffs for Revit-specific bugs.
 
 ## Agent configuration (shared by Claude Code and Antigravity)
 This file is the shared project instructions: Antigravity reads it directly, and `CLAUDE.md` imports it.
-Skills, agents, hooks and MCP config live in **one plugin folder, `customtools-kit/`**, which both harnesses load in place:
+Skills, agents and hooks live in **one plugin folder, `customtools-kit/`**, which both harnesses load in place:
 - `skills/`, `agents/`: shared. Edit them here only.
-- `.claude-plugin/plugin.json`, `hooks/hooks.json`, `.mcp.json`: the Claude Code stubs.
-- `.antigravity-plugin/plugin.json`, `hooks.json`, `mcp_config.json`: the Antigravity stubs.
-- The stubs only point at `tools/hooks/check_py.py` and `tools/revit_mcp/server.py`. Change logic in those scripts, not in the stubs.
+- `.claude-plugin/plugin.json`, `hooks/hooks.json`: the Claude Code stubs.
+- `.antigravity-plugin/plugin.json`, `hooks.json`: the Antigravity stubs.
+- The hook stubs only point at `tools/hooks/check_py.py`. Change logic in that script, not in the stubs.
 - Loaders: `.claude-plugin/marketplace.json` + `.claude/settings.json` (Claude), `.agents/plugins.json` (Antigravity).

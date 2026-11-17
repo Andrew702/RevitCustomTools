@@ -26,5 +26,5 @@ description: Scaffold a new pyRevit pushbutton in CustomTools (bundle folder, sc
      - prints a report with `output.linkify`.
    - Icons: copy `icon.png` / `icon.dark.png` from the closest existing button as placeholders, and tell the user to replace them.
 4. **Palette:** add `("<Label>", "<Panel>", "<Name>")` to `TOOLS` in `lib/customtools_palette.py`, under a fitting section. For a new panel that should be hidden, also add it to `HIDE_RIBBON_PANELS` and `SECTION_ICONS`. Remind the user that palette changes need a Revit restart.
-5. **Test:** run the `test-in-revit` skill if the bridge is reachable (`revit_ping`).
+5. **Test:** ask the user to save, click pyRevit Reload, then click-test the new button.
 6. **Summarise:** list the files created and the remaining manual steps.
