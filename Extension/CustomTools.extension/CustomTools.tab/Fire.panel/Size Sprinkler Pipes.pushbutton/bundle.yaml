@@ -1,0 +1,20 @@
+title: |-
+  Size
+  Pipes
+tooltip: >-
+  Size the sprinkler pipes in this view by the NFPA 13 Ordinary Hazard pipe
+  schedule (steel, by number of sprinklers fed).
+
+  1) Open the plan view of the level. Select pipes to size only those, or
+  select nothing for every sprinkler pipe in the view.
+  2) Click Size Pipes and read the summary.
+  3) Confirm. Optionally delete the old pipe tags, then run Smart Tag.
+
+  The largest pipe of each network is taken as the feed, and each pipe is
+  sized by the sprinklers downstream of it: 1" 2, 1-1/4" 3, 1-1/2" 5, 2" 10,
+  2-1/2" 20, 3" 40, 3-1/2" 65, 4" 100. Pipes feeding more than 100
+  sprinklers need hydraulic calculations: they are left alone and listed.
+  Looped networks are listed for a manual check.
+
+  Shift+Click: dry run (report only, nothing changes).
+author: Andrew Hany

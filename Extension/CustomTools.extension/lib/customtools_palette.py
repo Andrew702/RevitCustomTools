@@ -97,11 +97,14 @@ TOOLS = [
     ("Annotate", [
         ("Smart Tag", "Annotate", "Smart Tag"),
     ]),
+    ("Fire", [
+        ("Size Pipes", "Fire", "Size Sprinkler Pipes"),
+    ]),
 ]
 
 # Section header icons (Segoe MDL2 / Fluent icon codes). Unlisted -> SECTION_ICON_DEFAULT.
 SECTION_ICONS = {"Align": u"\uE8E4", "Selection": u"\uE8B3", "Measure": u"\uED5E",
-                 "Levels": u"\uE8FD", "Annotate": u"\uE8EC"}
+                 "Levels": u"\uE8FD", "Annotate": u"\uE8EC", "Fire": u"\uE945"}
 SECTION_ICON_DEFAULT = u""
 
 # Ribbon panels to hide (their buttons still work from the palette).
