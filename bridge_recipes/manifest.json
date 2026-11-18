@@ -1,0 +1,270 @@
+{
+  "_comment": "Read-only aec-model-bridge recipes for the revit-reader / revit-auditor subagents. Register each with revit_recipe_save (id, title, description, mode, params, code = <id>.py). See README.md.",
+  "recipes": [
+    {
+      "id": "mep_connectors",
+      "title": "MEP connectors of elements",
+      "description": "Every connector of the given MEP elements: origin (ft), direction, size (mm), connected state and the id/family/type it connects to. Use for open ends, head connector heights, what a pipe end is joined to.",
+      "mode": "read",
+      "params": [
+        {
+          "name": "ids",
+          "type": "string",
+          "required": true,
+          "max_length": 2000,
+          "description": "Comma-separated element ids (at most 200)."
+        }
+      ]
+    },
+    {
+      "id": "mep_chain",
+      "title": "Connected MEP chain from an element",
+      "description": "Walks the connected network outward from one element and lists every pipe, duct, fitting, accessory or terminal reached with hop count, type, size and location (ft). Use to copy an existing connection pattern.",
+      "mode": "read",
+      "params": [
+        {
+          "name": "id",
+          "type": "integer",
+          "required": true,
+          "min": 1,
+          "description": "Start element id."
+        },
+        {
+          "name": "max_hops",
+          "type": "integer",
+          "default": 6,
+          "min": 1,
+          "max": 40,
+          "description": "How many connections away to go."
+        },
+        {
+          "name": "max_elements",
+          "type": "integer",
+          "default": 60,
+          "min": 1,
+          "max": 500,
+          "description": "Stop after this many elements."
+        }
+      ]
+    },
+    {
+      "id": "pipe_routing_prefs",
+      "title": "Routing preferences of a pipe or duct type",
+      "description": "Lists the routing preference rules (segments, elbows, junctions, transitions, unions, caps) of a pipe or duct type, with size ranges, plus the preferred junction type.",
+      "mode": "read",
+      "params": [
+        {
+          "name": "type_id",
+          "type": "integer",
+          "default": 0,
+          "min": 0,
+          "description": "PipeType or DuctType id; 0 to look up by type_name."
+        },
+        {
+          "name": "type_name",
+          "type": "string",
+          "default": "",
+          "max_length": 200,
+          "description": "Exact type name, used when type_id is 0."
+        }
+      ]
+    },
+    {
+      "id": "rooms_at_point",
+      "title": "Rooms containing a point (host and links)",
+      "description": "Rooms in the host model and every loaded link that contain the point's x/y (tested 1 ft above each room's level): number, name, level, area, height limits, XY extents, which loop is outer, and the ordered boundary loops in host coordinates (8 points per line).",
+      "mode": "read",
+      "params": [
+        {
+          "name": "x",
+          "type": "number",
+          "required": true,
+          "unit": "ft",
+          "description": "Host X (ft)."
+        },
+        {
+          "name": "y",
+          "type": "number",
+          "required": true,
+          "unit": "ft",
+          "description": "Host Y (ft)."
+        },
+        {
+          "name": "z",
+          "type": "number",
+          "required": true,
+          "unit": "ft",
+          "description": "Host Z (ft); rooms whose level is more than max_level_gap_ft away are skipped."
+        },
+        {
+          "name": "level",
+          "type": "string",
+          "default": "",
+          "max_length": 200,
+          "description": "Only rooms on this exact level name (optional)."
+        },
+        {
+          "name": "max_level_gap_ft",
+          "type": "number",
+          "default": 40,
+          "min": 1,
+          "max": 1000,
+          "unit": "ft",
+          "description": "Skip rooms whose level elevation differs from z by more than this."
+        },
+        {
+          "name": "boundary",
+          "type": "boolean",
+          "default": true,
+          "description": "Also list boundary loops (host coordinates)."
+        },
+        {
+          "name": "room_id",
+          "type": "integer",
+          "default": 0,
+          "min": 0,
+          "description": "Only this room id (in its own document); 0 = all rooms at the point."
+        },
+        {
+          "name": "segments",
+          "type": "boolean",
+          "default": false,
+          "description": "List each boundary segment as start->end (ARC marked) instead of points; use when the point list does not close."
+        }
+      ]
+    },
+    {
+      "id": "elements_in_box",
+      "title": "Elements in a box (host and links)",
+      "description": "Elements of the given categories whose bounding box overlaps a box, in the host model and every loaded link, with z range and x/y extent in host coordinates. Use for obstruction, clearance and what-is-above checks.",
+      "mode": "read",
+      "params": [
+        {
+          "name": "x0",
+          "type": "number",
+          "required": true,
+          "unit": "ft",
+          "description": "Box corner X (ft)."
+        },
+        {
+          "name": "y0",
+          "type": "number",
+          "required": true,
+          "unit": "ft",
+          "description": "Box corner Y (ft)."
+        },
+        {
+          "name": "z0",
+          "type": "number",
+          "required": true,
+          "unit": "ft",
+          "description": "Box corner Z (ft)."
+        },
+        {
+          "name": "x1",
+          "type": "number",
+          "required": true,
+          "unit": "ft",
+          "description": "Opposite corner X (ft)."
+        },
+        {
+          "name": "y1",
+          "type": "number",
+          "required": true,
+          "unit": "ft",
+          "description": "Opposite corner Y (ft)."
+        },
+        {
+          "name": "z1",
+          "type": "number",
+          "required": true,
+          "unit": "ft",
+          "description": "Opposite corner Z (ft)."
+        },
+        {
+          "name": "categories",
+          "type": "string",
+          "required": true,
+          "max_length": 2000,
+          "description": "Comma-separated OST_ names or aliases (ducts, pipes, beams, floors, ceilings, walls, genericmodels)."
+        },
+        {
+          "name": "include_links",
+          "type": "boolean",
+          "default": true,
+          "description": "Also search loaded links."
+        },
+        {
+          "name": "include_host",
+          "type": "boolean",
+          "default": true,
+          "description": "Search the active model."
+        },
+        {
+          "name": "max_rows",
+          "type": "integer",
+          "default": 200,
+          "min": 1,
+          "max": 2000,
+          "description": "Most rows listed."
+        }
+      ]
+    },
+    {
+      "id": "link_walls_in_box",
+      "title": "Walls in a box (host and links)",
+      "description": "Walls in the host model and every loaded link whose bounding box overlaps a box, with type, width, level and location line in host coordinates. Use to find the real faces around a space.",
+      "mode": "read",
+      "params": [
+        {
+          "name": "x0",
+          "type": "number",
+          "required": true,
+          "unit": "ft",
+          "description": "Box corner X (ft)."
+        },
+        {
+          "name": "y0",
+          "type": "number",
+          "required": true,
+          "unit": "ft",
+          "description": "Box corner Y (ft)."
+        },
+        {
+          "name": "z0",
+          "type": "number",
+          "required": true,
+          "unit": "ft",
+          "description": "Box corner Z (ft)."
+        },
+        {
+          "name": "x1",
+          "type": "number",
+          "required": true,
+          "unit": "ft",
+          "description": "Opposite corner X (ft)."
+        },
+        {
+          "name": "y1",
+          "type": "number",
+          "required": true,
+          "unit": "ft",
+          "description": "Opposite corner Y (ft)."
+        },
+        {
+          "name": "z1",
+          "type": "number",
+          "required": true,
+          "unit": "ft",
+          "description": "Opposite corner Z (ft)."
+        },
+        {
+          "name": "include_host",
+          "type": "boolean",
+          "default": true,
+          "description": "Search the active model."
+        }
+      ]
+    }
+  ]
+}
