@@ -2,6 +2,33 @@
 
 pyRevit extension for **Revit 2025**, written by Andrew Hany. It mostly holds MEP alignment, selection and measuring tools, plus a dockable palette.
 
+## Setup (outside source control)
+The extension needs no third-party Python packages, but it does depend on the installs and settings below. None of them live in the repo.
+
+**Required: running the tools in Revit**
+1. Install **Revit 2025**. The code targets the 2025 API.
+2. Install **pyRevit** as a master clone at `%APPDATA%\pyRevit-Master`. It provides IronPython 2.7 and the `pyrevit` library.
+3. In pyRevit Settings, add `<repo>\Extension` to **Custom Extension Directories**, then Reload. The setting is stored in `%APPDATA%\pyRevit\pyRevit_config.ini` (`userextensions`). Restart Revit to bring up the palette.
+
+**Required: agent harness**
+4. Put **Python 3** on PATH as `python`. The edit hook runs `python tools/hooks/check_py.py` after every edit.
+5. **Claude Code:** register the plugin once per clone, from the repo root. This writes the clone's absolute path to the gitignored `.claude/settings.local.json`. A directory marketplace needs an absolute path, so it can't go in the shared settings.
+   ```
+   claude plugin marketplace add "<absolute repo path>" --scope local
+   claude plugin install customtools-kit@customtools-local --scope local
+   ```
+   **Antigravity:** loads `customtools-kit` through `.agents/plugins.json`. Nothing to run.
+
+**Optional: live model bridge** (needed by the `revit-reader` / `revit-auditor` subagents)
+6. Install **AEC Model Bridge** to `C:\ProgramData\AECModelBridge\`. It installs both the MCP server's Python and the Revit panel.
+7. Create the workspace folders: `Documents\AEC Model Bridge`, which holds `plans\`, and `C:\RevitProjects` if you use it. `.mcp.json` hard-codes `C:\Users\user22.DOMAIN\...`, so edit those paths on any other machine or account.
+
+**Optional: rebuilding the API reference skill**
+8. Install the .NET SDK, then `dotnet tool install --global dll2llm`. Run `python tools/gen_api_skill.py`. It reads `RevitAPI.dll` / `RevitAPIUI.xml` from `C:\Program Files\Autodesk\Revit 2025` by default; pass `--revit <dir>` for another location.
+
+**Optional: editor**
+9. VS Code with the Python extension (Pylance) picks up `extraPaths` from `.vscode/settings.json`. For Revit API completions, it also expects type stubs at `E:/Revit_Extensions/_stubs`. Edit that path if your stubs live somewhere else.
+
 ## Runtime
 - pyRevit master clone: `%APPDATA%\pyRevit-Master`. The library is in `pyrevitlib/`. The CLI is `bin/pyrevit.exe` and is not on PATH.
 - Scripts run on **IronPython 2.7**. All code outside `tools/` must work in both Python 2 and Python 3:
