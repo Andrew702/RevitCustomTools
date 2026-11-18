@@ -12,16 +12,17 @@ pyRevit extension for **Revit 2025**, written by Andrew Hany. It mostly holds ME
 - An edit hook (`tools/hooks/check_py.py`) checks every `.py` and `bundle.yaml` file you edit. Fix whatever it reports.
 
 ## Layout
-- `CustomTools.tab/<Panel>.panel/<Name>.pushbutton/` holds `script.py`, `bundle.yaml` (`title`, `tooltip`, `author`), `icon.png` and `icon.dark.png`.
+All Revit code lives in `Extension/CustomTools.extension/` (`EXT` below). pyRevit loads it because the repo's `Extension/` folder is linked as a custom extension directory in pyRevit Settings.
+- `EXT/CustomTools.tab/<Panel>.panel/<Name>.pushbutton/` holds `script.py`, `bundle.yaml` (`title`, `tooltip`, `author`), `icon.png` and `icon.dark.png`.
   - Copy `Align.panel/Batch Align.pushbutton/` as the reference.
-- `CustomTools.tab/lib/`: shared tool logic, importable by name from any button (`import mepalign_core as core`).
+- `EXT/CustomTools.tab/lib/`: shared tool logic, importable by name from any button (`import mepalign_core as core`).
   - Pattern: keep `script.py` thin (docstring plus `run()`) and put the logic in `lib/<tool>_core.py` or `<tool>_ui.py`.
-- `lib/`: extension-wide modules. Today that is the palette, `customtools_palette.py` + `.xaml`.
-- `startup.py`: starts the palette. Don't edit it unless asked.
+- `EXT/lib/`: extension-wide modules. Today that is the palette, `customtools_palette.py` + `.xaml`.
+- `EXT/startup.py`: starts the palette. Don't edit it unless asked.
 - `oldmcp server/`: the retired pyRevit Routes MCP bridge (server, `ClaudeBridge.extension`, its `test-in-revit` skill and Antigravity stub), kept for reference only. Nothing loads it.
 
 ## Palette registration (important)
-To show a new button in the palette, add a `(label, panel, button)` entry to `TOOLS` in `lib/customtools_palette.py`.
+To show a new button in the palette, add a `(label, panel, button)` entry to `TOOLS` in `EXT/lib/customtools_palette.py`.
 - Keep `HIDE_RIBBON_PANELS` empty. Revit refuses `PostCommand` for a button in a hidden panel ("cannot be invoked in this context"), so its palette tile would silently do nothing.
 - Folder names are given without the `.panel` / `.pushbutton` suffix.
 - Changes to the palette module need a **Revit restart**. pyRevit Reload is not enough.
@@ -68,5 +69,5 @@ Skills, agents and hooks live in **one plugin folder, `customtools-kit/`**, whic
 - `.claude-plugin/plugin.json`, `hooks/hooks.json`: the Claude Code stubs.
 - `.antigravity-plugin/plugin.json`, `hooks.json`: the Antigravity stubs.
 - The hook stubs only point at `tools/hooks/check_py.py`. Change logic in that script, not in the stubs.
-- Loaders: `.claude-plugin/marketplace.json` + `.claude/settings.json` (Claude), `.agents/plugins.json` (Antigravity).
+- Loaders: `.claude-plugin/marketplace.json` + `.claude/settings.json`, plus a one-time local registration (Claude, see `CLAUDE.md`); `.agents/plugins.json` (Antigravity).
 - Exception: the Revit MCP subagents (`revit-reader`, `revit-auditor`) live in `.claude/agents/`. They are Claude-only (`model: sonnet` + MCP tool names). See `CLAUDE.md`.

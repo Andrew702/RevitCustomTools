@@ -2,8 +2,8 @@
   "python.analysis.extraPaths": [
     "${env:APPDATA}/pyRevit-Master/pyrevitlib",
     "${env:APPDATA}/pyRevit-Master/site-packages",
-    "${workspaceFolder}/CustomTools.tab/lib",
-    "${workspaceFolder}/lib",
+    "${workspaceFolder}/Extension/CustomTools.extension/CustomTools.tab/lib",
+    "${workspaceFolder}/Extension/CustomTools.extension/lib",
     "E:/Revit_Extensions/_stubs"
   ],
   "python.analysis.typeCheckingMode": "basic",

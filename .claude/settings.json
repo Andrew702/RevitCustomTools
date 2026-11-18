@@ -18,13 +18,5 @@
   "enabledMcpjsonServers": ["aec-model-bridge"],
   "enabledPlugins": {
     "customtools-kit@customtools-local": true
-  },
-  "extraKnownMarketplaces": {
-    "customtools-local": {
-      "source": {
-        "source": "directory",
-        "path": "E:/Revit_Extensions/CustomTools.extension"
-      }
-    }
   }
 }
