@@ -44,12 +44,13 @@ Tools are click-tested in Revit by the user:
 - Palette changes: restart Revit. Reload doesn't pick them up.
 
 ### Live model (optional): `aec-model-bridge` MCP server
-`.mcp.json` registers `aec-model-bridge`, enabled in `.claude/settings.json`. It is a separate install (venv outside this repo) and is not part of this extension.
+`.mcp.json` registers `aec-model-bridge`, enabled in `.claude/settings.json`. It is a separate install, not part of this extension. It runs from the installer's own Python (`C:\ProgramData\AECModelBridge\python`, started with `python.exe -m revit_mcp_server`), the same copy the Revit panel uses, so the panel and the MCP server always share one version. (The installed `Scripts\*.exe` launchers exit silently, so don't use them.)
 - Read-only tools (`revit_get_*`, `revit_list_*`, `revit_get_selection`, ...) run immediately and need Revit open.
 - Tools that change the model need an approved plan: call `plan_actions`, then stop and ask the user to approve it in the Revit panel or with `aec-model-bridge-approve`. You cannot approve it yourself. Only the user's go-ahead lets you call `execute_plan`. (If `revit_get_context` reports `server.dev_mode` true, write tools run directly.)
 - The bridge is limited to `Documents\AEC Model Bridge` and `C:\RevitProjects`. Lengths are in feet.
 - Plans go to the first allowed directory, not to `MCP_REVIT_WORKSPACE_DIR` alone, so `Documents\AEC Model Bridge` is listed first in `MCP_REVIT_ALLOWED_DIRECTORIES`. That puts them in `Documents\AEC Model Bridge\plans`, where the Revit panel reads them.
-- Approve from the command line with the venv's `aec-model-bridge-approve.exe`. The copy on PATH (Python312) reads a different folder.
+- Approve from the command line with `C:\ProgramData\AECModelBridge\python\python.exe -m revit_mcp_server.approve_cli approve <plan_id>`. Set `MCP_REVIT_WORKSPACE_DIR` and `MCP_REVIT_ALLOWED_DIRECTORIES` as in `.mcp.json`, or pass `--workspace`. The `aec-model-bridge-approve` on PATH (Python312) reads a different folder.
+- If the panel ever reports "plan content does not match its stored hash", the installed `revit_mcp_server` is older than the one the MCP server runs. Update or reinstall AEC Model Bridge and restart Revit.
 - It does not reload pyRevit. The click-test steps above still apply to this extension's code.
 - The old pyRevit Routes bridge (`revit_exec`, `revit_ping`) is retired and lives in `oldmcp server/`.
 
