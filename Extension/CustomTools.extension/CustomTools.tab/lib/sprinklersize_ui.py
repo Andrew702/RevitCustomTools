@@ -61,6 +61,16 @@ def _report(output, plan, dry_run):
         for p, want in plan.nosize[:40]:
             output.print_md(u"- {} wants {} mm".format(_link(output, p),
                                                        _fmt(want)))
+    output.print_md(u"### Fittings and reducers")
+    output.print_md(u"- {} fitting connector(s) matched to their pipe\n"
+                    u"- {} reducer(s) slid {:g} mm off their fitting".format(
+                        plan.fit_fixed, plan.red_moved, core.GAP_MM))
+    for el, why in plan.fit_bad[:60]:
+        output.print_md(u"- NOT resized: {} - {}".format(_link(output, el),
+                                                         why))
+    for el, why in plan.red_skipped[:60]:
+        output.print_md(u"- reducer {} not moved: {}".format(
+            _link(output, el), why))
     if plan.loop_nets:
         output.print_md(u"### Looped networks - check by hand")
         for p, n in plan.loop_nets:
@@ -103,9 +113,11 @@ def run():
     ok = forms.alert(
         "{} of {} pipes will change size.\n{} pipes feed more than 100 "
         "sprinklers and stay as they are.\n\nShift+Click first if you want "
-        "the full report before changing anything.\n\nApply the new "
-        "sizes?".format(len(plan.changes), plan.same + len(plan.changes),
-                        len(plan.over)),
+        "the full report before changing anything.\n\nFittings are resized "
+        "to match, and reducers are slid {:g} mm off their fitting.\n\n"
+        "Apply the new sizes?".format(
+            len(plan.changes), plan.same + len(plan.changes),
+            len(plan.over), core.GAP_MM),
         yes=True, no=True)
     if not ok:
         script.exit()
@@ -113,11 +125,3 @@ def run():
     collector = FailureCollector()
     core.apply_plan(doc, plan, collector)
     _report(output, plan, False)
-
-    if forms.alert("Delete the existing pipe tags in this view?\n\nThen "
-                   "run Smart Tag to place new ones along the pipes, "
-                   "clear of the architecture and each other.",
-                   yes=True, no=True):
-        n = core.delete_pipe_tags(doc, view)
-        output.print_md(u"Deleted {} pipe tag(s). Now click **Smart Tag**."
-                        .format(n))

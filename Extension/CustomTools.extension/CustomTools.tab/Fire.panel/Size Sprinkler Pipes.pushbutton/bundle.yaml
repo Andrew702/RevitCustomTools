@@ -8,7 +8,11 @@ tooltip: >-
   1) Open the plan view of the level. Select pipes to size only those, or
   select nothing for every sprinkler pipe in the view.
   2) Click Size Pipes and read the summary.
-  3) Confirm. Optionally delete the old pipe tags, then run Smart Tag.
+  3) Confirm.
+
+  Fittings are resized to match their pipes, and any reducer that sits right
+  against a fitting is slid 100 mm along its pipe, joined by a new piece of
+  pipe. One undo step. Fittings that can't take the size are listed.
 
   The largest pipe of each network is taken as the feed, and each pipe is
   sized by the sprinklers downstream of it: 1" 2, 1-1/4" 3, 1-1/2" 5, 2" 10,

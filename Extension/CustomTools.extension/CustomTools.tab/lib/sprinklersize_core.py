@@ -228,6 +228,11 @@ class Plan(object):
         self.loop_nets = []      # (root pipe, loop count)
         self.sprinklers = 0
         self.networks = 0
+        self.elems = {}          # {id: element} of the walked network
+        self.fit_fixed = 0       # fitting connectors resized to their pipe
+        self.fit_bad = []        # (fitting, text) still mismatched
+        self.red_moved = 0       # reducers slid off their fitting
+        self.red_skipped = []    # (reducer, text)
 
 
 def make_plan(doc, view, only_ids=None):
@@ -244,6 +249,7 @@ def make_plan(doc, view, only_ids=None):
         return plan
 
     elems, adj = build_network(doc, pipes)
+    plan.elems = elems
     plan.sprinklers = len([1 for e in elems.values()
                            if _cat(e) == CAT_SPRINKLER])
     for comp in components(adj):
@@ -279,11 +285,148 @@ def make_plan(doc, view, only_ids=None):
     return plan
 
 
-def apply_plan(doc, plan, collector):
-    """Set the new diameters. Largest pipes first so fittings follow."""
-    from mepalign_core import start_transaction
-    t = start_transaction(doc, "Size sprinkler pipes (NFPA 13 OH)", collector)
+GAP_MM = 100.0          # clear pipe between a fitting and a slid reducer
+MIN_LEFT_MM = 50.0      # keep at least this much pipe on the far side
+R_TOL = 0.0005          # feet; connector radii closer than this match
+
+
+def _part_type(el):
     try:
+        return el.MEPModel.PartType
+    except Exception:
+        return None
+
+
+def _pipe_end(c):
+    """The pipe connector joined to `c`, or None."""
+    for r in c.AllRefs:
+        if isinstance(r.Owner, Pipe):
+            return r
+    return None
+
+
+def _fittings_near(plan):
+    """Fittings (not pipes/sprinklers) that touch a pipe that was resized."""
+    changed = set(eid_int(ch.pipe.Id) for ch in plan.changes if ch.ok)
+    out = {}
+    for k, el in plan.elems.items():
+        if _cat(el) != int(BIC.OST_PipeFitting):
+            continue
+        for c in physical_connectors(el):
+            if not c.IsConnected:
+                continue
+            for r in c.AllRefs:
+                if eid_int(r.Owner.Id) in changed:
+                    out[k] = el
+    return out
+
+
+def resize_fittings(doc, plan):
+    """Match every fitting connector to the pipe now joined to it (two
+    passes: a connector that refuses first often accepts after the others
+    changed)."""
+    fits = _fittings_near(plan)
+    for _ in range(2):
+        for el in fits.values():
+            for c in physical_connectors(el):
+                other = _pipe_end(c) if c.IsConnected else None
+                if other is None or abs(c.Radius - other.Radius) <= R_TOL:
+                    continue
+                try:
+                    c.Radius = other.Radius
+                except Exception:
+                    pass
+        doc.Regenerate()
+    for el in fits.values():
+        bad = False
+        for c in physical_connectors(el):
+            other = _pipe_end(c) if c.IsConnected else None
+            if other is None:
+                continue
+            if abs(c.Radius - other.Radius) <= R_TOL:
+                plan.fit_fixed += 1
+            else:
+                bad = True
+        if bad:
+            plan.fit_bad.append(
+                (el, u"connector size differs from its pipe - needs a "
+                     u"reducer or a manual resize"))
+    return fits
+
+
+def _other_side(t, c):
+    for x in physical_connectors(t):
+        if x.Id != c.Id:
+            return x
+    return None
+
+
+def separate_reducers(doc, plan, fits):
+    """Slide each reducer that sits right against another fitting a short
+    way along its pipe, and join the fitting to it with a new piece of
+    pipe."""
+    for k, t in list(fits.items()):
+        if _part_type(t) != DB.PartType.Transition:
+            continue
+        conns = physical_connectors(t)
+        if len(conns) != 2:
+            continue
+        # side glued to another fitting (not a pipe)
+        glued, far = None, None
+        for c in conns:
+            if not c.IsConnected:
+                continue
+            refs = [r for r in c.AllRefs if not isinstance(r.Owner, Pipe)
+                    and _cat(r.Owner) == int(BIC.OST_PipeFitting)]
+            if refs:
+                glued = (c, refs[0])
+        if glued is None:
+            continue
+        gc, gref = glued
+        oc = _other_side(t, gc)
+        pipe_ref = _pipe_end(oc) if oc is not None and oc.IsConnected else None
+        if pipe_ref is None:
+            plan.red_skipped.append((t, u"no pipe on its far side"))
+            continue
+        pipe = pipe_ref.Owner
+        axis = oc.Origin.Subtract(gc.Origin)
+        if axis.GetLength() < 1e-6:
+            axis = gc.CoordinateSystem.BasisZ.Negate()
+        axis = axis.Normalize()
+        try:
+            room = pipe.Location.Curve.Length / MM
+        except Exception:
+            room = 0.0
+        if room < GAP_MM + MIN_LEFT_MM:
+            plan.red_skipped.append((t, u"only {:.0f} mm of pipe beyond it"
+                                     .format(room)))
+            continue
+        sub = DB.SubTransaction(doc)
+        sub.Start()
+        try:
+            gc.DisconnectFrom(gref)
+            DB.ElementTransformUtils.MoveElement(
+                doc, t.Id, axis.Multiply(GAP_MM * MM))
+            doc.Regenerate()
+            if not oc.IsConnected:
+                raise Exception("far pipe came loose")
+            Pipe.Create(doc, pipe.GetTypeId(), pipe.ReferenceLevel.Id,
+                        gref, gc)
+            sub.Commit()
+            plan.red_moved += 1
+        except Exception as ex:
+            sub.RollBack()
+            plan.red_skipped.append((t, u"{}".format(ex)))
+
+
+def apply_plan(doc, plan, collector):
+    """Set the new diameters, resize the fittings, slide the reducers.
+    One undo step."""
+    from mepalign_core import start_transaction
+    group = DB.TransactionGroup(doc, "Size sprinkler pipes (NFPA 13 OH)")
+    group.Start()
+    try:
+        t = start_transaction(doc, "Set pipe diameters", collector)
         for ch in sorted(plan.changes, key=lambda c: -c.new_mm):
             try:
                 par = ch.pipe.get_Parameter(
@@ -296,30 +439,18 @@ def apply_plan(doc, plan, collector):
             except Exception as ex:
                 ch.ok, ch.note = False, u"{}".format(ex)
         doc.Regenerate()
-        status = t.Commit()
-        if status != DB.TransactionStatus.Committed:
+        if t.Commit() != DB.TransactionStatus.Committed:
             for ch in plan.changes:
                 ch.ok = False
                 ch.note = u"rolled back: " + u"; ".join(collector.errors[:2])
-    except Exception:
-        t.RollBack()
-        raise
+            group.RollBack()
+            return
 
-
-def delete_pipe_tags(doc, view):
-    """Delete the pipe tags in `view`. Returns how many."""
-    ids = [t.Id for t in (DB.FilteredElementCollector(doc, view.Id)
-                          .OfCategory(BIC.OST_PipeTags)
-                          .WhereElementIsNotElementType())]
-    if not ids:
-        return 0
-    t = DB.Transaction(doc, "Delete pipe tags in view")
-    t.Start()
-    try:
-        for i in ids:
-            doc.Delete(i)
-        t.Commit()
+        t2 = start_transaction(doc, "Resize fittings and reducers", collector)
+        fits = resize_fittings(doc, plan)
+        separate_reducers(doc, plan, fits)
+        t2.Commit()
+        group.Assimilate()
     except Exception:
-        t.RollBack()
+        group.RollBack()
         raise
-    return len(ids)
