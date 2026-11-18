@@ -69,3 +69,4 @@ Skills, agents and hooks live in **one plugin folder, `customtools-kit/`**, whic
 - `.antigravity-plugin/plugin.json`, `hooks.json`: the Antigravity stubs.
 - The hook stubs only point at `tools/hooks/check_py.py`. Change logic in that script, not in the stubs.
 - Loaders: `.claude-plugin/marketplace.json` + `.claude/settings.json` (Claude), `.agents/plugins.json` (Antigravity).
+- Exception: the Revit MCP subagents (`revit-reader`, `revit-auditor`) live in `.claude/agents/`. They are Claude-only (`model: sonnet` + MCP tool names). See `CLAUDE.md`.
