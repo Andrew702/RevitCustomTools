@@ -46,6 +46,7 @@ All Revit code lives in `Extension/CustomTools.extension/` (`EXT` below). pyRevi
   - Pattern: keep `script.py` thin (docstring plus `run()`) and put the logic in `lib/<tool>_core.py` or `<tool>_ui.py`.
 - `EXT/lib/`: extension-wide modules. Today that is the palette, `customtools_palette.py` + `.xaml`.
 - `EXT/startup.py`: starts the palette. Don't edit it unless asked.
+- `bridge_recipes/`: read-only aec-model-bridge recipes (IronPython, run inside Revit by the bridge, not by pyRevit) for the Revit MCP subagents. See its `README.md`.
 - `oldmcp server/`: the retired pyRevit Routes MCP bridge (server, `ClaudeBridge.extension`, its `test-in-revit` skill and Antigravity stub), kept for reference only. Nothing loads it.
 
 ## Palette registration (important)

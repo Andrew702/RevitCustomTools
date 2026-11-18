@@ -16,3 +16,6 @@ Leader rules:
 - Keep for yourself: interpreting results, design decisions, `plan_actions`, `execute_plan`, pyRevit code changes, and anything ambiguous.
 - After an approved `execute_plan`, send `revit-reader` to verify the result.
 - If a subagent's "Obstacles Encountered" section isn't "None", resolve that before you act on its data.
+- One question per brief. Split a multi-part need into several agents and run them in parallel.
+- Both agents can run the read-only **recipes** in `bridge_recipes/` through `revit_recipe_run`, with no approval needed. The recipes cover connectors (`mep_connectors`), connected chains (`mep_chain`), routing preferences (`pipe_routing_prefs`), and rooms, elements and walls in linked models (`rooms_at_point`, `elements_in_box`, `link_walls_in_box`). See `bridge_recipes/README.md`.
+- When an agent reports a data gap, fill it by adding or extending a recipe there and re-saving it with `revit_recipe_save`. Don't run the read yourself. `revit_execute_python` in read mode is the leader's last resort; with it, return text through `__output__`, because `print()` output comes back UTF-16 garbled.
