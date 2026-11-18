@@ -6,8 +6,8 @@
       "args": [],
       "env": {
         "MCP_REVIT_MODE": "bridge",
-        "MCP_REVIT_WORKSPACE_DIR": "C:\\RevitProjects",
-        "MCP_REVIT_ALLOWED_DIRECTORIES": "C:\\RevitProjects"
+        "MCP_REVIT_WORKSPACE_DIR": "C:\\Users\\user22.DOMAIN\\Documents\\AEC Model Bridge",
+        "MCP_REVIT_ALLOWED_DIRECTORIES": "C:\\Users\\user22.DOMAIN\\Documents\\AEC Model Bridge;C:\\RevitProjects"
       }
     }
   }
