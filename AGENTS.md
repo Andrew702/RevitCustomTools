@@ -84,6 +84,7 @@ Tools are click-tested in Revit by the user:
 - The old pyRevit Routes bridge (`revit_exec`, `revit_ping`) is retired and lives in `oldmcp server/`.
 
 ## Workflow skills
+- `mep-pyrevit-tools`: design, write, fix or speed up any tool that edits, sizes or annotates ducts, pipes, fittings or other MEP elements. It runs understand → probe the model → spec (user approves) → code → edge-case click test → verify. Use it together with `new-pyrevit-tool`.
 - `new-pyrevit-tool`: scaffold a new button.
 - `revit-api-check`: confirm an API member exists before using it.
 - `revit-api-reference`: offline Revit 2025 API reference (all DB and UI types and members). It is generated. Rebuild it with `python tools/gen_api_skill.py`, which needs `dotnet tool install --global dll2llm` and Revit 2025 installed.
