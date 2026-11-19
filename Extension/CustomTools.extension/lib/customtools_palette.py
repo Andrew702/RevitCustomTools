@@ -95,7 +95,7 @@ TOOLS = [
         ("Check Levels", "Levels", "Check Levels"),
     ]),
     ("Annotate", [
-        ("Smart Tag", "Annotate", "Smart Tag"),
+        ("Pipe Smart Tag", "Annotate", "Pipe Smart Tag"),
     ]),
     ("Fire", [
         ("Size Pipes", "Fire", "Size Sprinkler Pipes"),

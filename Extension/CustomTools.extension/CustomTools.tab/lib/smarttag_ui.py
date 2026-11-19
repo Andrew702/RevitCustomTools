@@ -1,12 +1,13 @@
 # -*- coding: utf-8 -*-
-"""UI flow for the "Smart Tag" button (pipes).
+"""UI flow for the "Pipe Smart Tag" button.
 
 1. Pipes = the current selection, or every pipe visible in the active view
    when nothing is selected.
 2. Dialog: tag type per piping system (remembered per project) + options.
 3. One tag per run (same system + size, through elbows / couplings / valves,
-   stopping at tees), on the longest visible segment, in the first spot that
-   does not overlap other tags, text, fittings or pipes.
+   stopping at tees), on the longest visible segment, at the chosen distance
+   from the pipe, in the first spot that does not overlap other tags, text,
+   fittings or pipes, preferring spots off the linked model.
 4. Report. Shift+Click = dry run: tags are placed, reported, rolled back.
 """
 from __future__ import print_function
@@ -21,8 +22,9 @@ import mepalign_core as mep
 import smarttag_core as core
 from smarttag_dialog import SmartTagDialog, SKIP
 
-TOOL = "Smart Tag"
-SETTINGS_ID = "SmartTag"
+TOOL = "Pipe Smart Tag_V1.0"
+SETTINGS_ID = "SmartTag"          # kept: remembered choices survive the rename
+SETTINGS_VERSION = 3
 
 # Set by run(): lib modules are cached between clicks.
 doc = None
@@ -58,13 +60,15 @@ def save_settings(mapping, opts):
     data = {
         "map": mapping,
         "min_length_mm": opts.min_length_mm,
+        "offset_mm": opts.offset_mm,
         "gap_mm": opts.gap_mm,
         "per_segment": opts.per_segment,
         "leaders": opts.leaders,
         "follow_pipe": opts.follow_pipe,
         "stack": opts.stack,
         "skip_short": opts.skip_short,
-        "version": 2,
+        "avoid_link": opts.avoid_link,
+        "version": SETTINGS_VERSION,
     }
     try:
         text = json.dumps(data, indent=2, ensure_ascii=False)
@@ -76,16 +80,20 @@ def save_settings(mapping, opts):
 
 def options_from(saved):
     o = core.Options()
-    keys = ("min_length_mm", "gap_mm")
-    if saved.get("version", 1) < 2:
-        keys = ("min_length_mm",)    # v1 default gap (1.5 mm) was too wide
+    version = saved.get("version", 1)
+    keys = ["min_length_mm", "gap_mm", "offset_mm"]
+    if version < 2:
+        keys.remove("gap_mm")        # v1 default gap (1.5 mm) was too wide
     for key in keys:
         try:
             setattr(o, key, float(saved.get(key, getattr(o, key))))
         except (TypeError, ValueError):
             pass
-    for key in ("per_segment", "leaders", "follow_pipe", "stack",
-                "skip_short"):
+    flags = ["per_segment", "leaders", "follow_pipe", "stack", "skip_short",
+             "avoid_link"]
+    if version < 3:
+        flags.remove("leaders")      # v3: tags sit beside the pipe by default
+    for key in flags:
         if key in saved:
             setattr(o, key, bool(saved[key]))
     return o
@@ -122,7 +130,8 @@ def run():
 
     # ---- 1. Checks and scope ----------------------------------------------
     if not _check_view(view):
-        forms.alert("Smart Tag works in plan, section and elevation views.\n\n"
+        forms.alert("Pipe Smart Tag works in plan, section and elevation "
+                    "views.\n\n"
                     "Open one of those and run it again.", exitscript=True)
 
     pipes, from_selection = _scope_pipes()
@@ -188,6 +197,7 @@ def run():
 
     runs = core.build_runs(segments, per_segment=opts.per_segment)
     todo = []
+    tagged_segs = []       # runs that already carry their tag
     for run_ in runs:
         seg = run_[0]
         tid = seg_type.get(seg.id)
@@ -200,19 +210,24 @@ def run():
         if any(tid_int in existing.get(s.id, ()) for s in run_):
             skipped.append(core.Placed(seg, core.Placed.SKIP,
                                        u"already tagged", None, len(run_)))
+            tagged_segs.extend(run_)
             continue
         if seg.vis is None:
             skipped.append(core.Placed(seg, core.Placed.SKIP,
                                        u"outside the crop region", None,
                                        len(run_)))
             continue
-        if seg.length < max(min_len, 1e-6):
-            why = (u"seen end-on in this view" if seg.length < 1e-6 else
-                   u"shorter than {:g} mm".format(opts.min_length_mm))
-            skipped.append(core.Placed(seg, core.Placed.SKIP, why, None,
+        if seg.length < 1e-6:
+            skipped.append(core.Placed(seg, core.Placed.SKIP,
+                                       u"seen end-on in this view", None,
                                        len(run_)))
             continue
-        todo.append((run_, tid))
+        # Short runs are still sent on: core.keep_lone_sizes skips one only
+        # when a tag of the same system + size is nearby.
+        short = None
+        if seg.length < min_len:
+            short = u"shorter than {:g} mm".format(opts.min_length_mm)
+        todo.append((run_, tid, short))
 
     # Longest runs first: they get the best spots.
     todo.sort(key=lambda x: -sum(s.length for s in x[0]))
@@ -230,7 +245,24 @@ def run():
         except Exception:
             continue
         if s.length > 1e-6:
-            obstacles.add_seg(s.a, s.b, s.half)
+            obstacles.add_seg(s.a, s.b, s.half, owner=s.id)
+
+    soft, link_count = None, 0
+    if opts.avoid_link and todo:
+        pts = []
+        for item in todo:
+            for s in item[0]:
+                pts.append(s.p0)
+                pts.append(s.p1)
+        # Reach of the farthest spot: leaders, plus stacked columns of up to
+        # ~30 tags (about 5 paper mm each) beside a rack.
+        pad = frame.paper(40.0 + 5.0 * min(len(todo), 30))
+        try:
+            soft, link_count = core.link_obstacles(doc, view, frame, pts, pad)
+        except Exception as ex:
+            soft, link_count = None, None
+            output.print_md(u"*Linked model not checked: {}*".format(
+                core._msg(ex)))
 
     # ---- 5. Tag -------------------------------------------------------------
     placed = []
@@ -242,11 +274,11 @@ def run():
     t = None
     try:
         t = mep.start_transaction(doc, TOOL, collector)
-        with forms.ProgressBar(title="Smart Tag: {value} of {max_value}",
+        with forms.ProgressBar(title=TOOL + ": {value} of {max_value}",
                                cancellable=True) as pb:
             def progress(i, msg):
                 try:
-                    pb.title = (u"Smart Tag: " + msg +
+                    pb.title = (TOOL + u": " + msg +
                                 u" ({value} of {max_value})")
                 except Exception:
                     pass
@@ -254,7 +286,8 @@ def run():
 
             placed = core.place_all(doc, view, frame, todo, obstacles, opts,
                                     progress=progress,
-                                    cancelled=lambda: pb.cancelled)
+                                    cancelled=lambda: pb.cancelled,
+                                    soft=soft, tagged_segs=tagged_segs)
             cancelled = bool(pb.cancelled)
         skipped += [p for p in placed if p.status == core.Placed.SKIP]
         placed = [p for p in placed if p.status != core.Placed.SKIP]
@@ -276,7 +309,7 @@ def run():
 
     # ---- 6. Report -----------------------------------------------------------
     _report(output, dry_run, cancelled, from_selection, placed, skipped,
-            collector, commit_errors)
+            collector, commit_errors, opts, link_count)
 
 
 def _pipe_text(output, seg):
@@ -286,7 +319,7 @@ def _pipe_text(output, seg):
 
 
 def _report(output, dry_run, cancelled, from_selection, placed, skipped,
-            collector, commit_errors):
+            collector, commit_errors, opts, link_count):
     output.set_title(TOOL)
     if dry_run:
         output.print_md("## DRY RUN - nothing was changed")
@@ -315,6 +348,18 @@ def _report(output, dry_run, cancelled, from_selection, placed, skipped,
             len([p for p in placed if p.kind == "leader"]),
             len([p for p in placed if p.kind == "stack"]),
             len(over), len(skip), len(errs)))
+    forced = [p for p in placed if getattr(p, "forced", False)]
+    if forced:
+        output.print_md(
+            u"*{} short pipe(s) tagged anyway: no tag of the same system and "
+            u"size nearby.*".format(len(forced)))
+    if opts.avoid_link and link_count is not None:
+        output.print_md(
+            u"**Linked model:** {} element(s) checked near the pipes; {} "
+            u"tag(s) still sit over one (no clear spot close to the "
+            u"pipe).".format(link_count,
+                             len([p for p in placed
+                                  if getattr(p, "over_link", False)])))
 
     # Count per system
     per_sys = {}

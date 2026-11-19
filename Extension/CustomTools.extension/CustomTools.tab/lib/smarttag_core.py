@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Core logic for the "Smart Tag" button: tag pipes in the active view with
-the tag type chosen for their system, one tag per run, and place each tag
-where it does not overlap other tags, text or pipes.
+"""Core logic for the "Pipe Smart Tag" button: tag pipes in the active view
+with the tag type chosen for their system, one tag per run, and place each
+tag close to its pipe where it does not overlap other tags, text or pipes,
+and where possible stays off the linked model (soft obstacles).
 
 Everything is solved in 2D "view coordinates":
     U = distance along view.RightDirection, V = along view.UpDirection
@@ -38,20 +39,30 @@ LEADER_STEPS = (1.2, 2.4)
 W_OVERLAP = 20.0          # tag/leader against another new tag/leader
 W_FIXED = 20.0            # tag against an existing tag/text/fitting/pipe
 W_CROP = 200.0            # tag outside the crop region
-PREF_BELOW = 0.1          # below / left of the pipe instead of above
+W_LINK = 0.6              # per linked-model element under a tag ...
+SOFT_CAP = 0.9            # ... capped, so the link only slides a tag along
+                          # its pipe: it never flips it to the other side
+                          # (PREF_BELOW) or onto a leader (PREF_LEADER)
+PREF_BELOW = 1.0          # below / left of the pipe instead of above
 PREF_ALONG = 0.6          # x |t - 0.5| * 2: away from the middle
 PREF_LEADER = 2.0         # + step: leader instead of beside the pipe
 PREF_STACK = 1.2          # stacked column in a rack
 PREF_OFFSET = 0.5         # beside the pipe instead of Revit's own spot
 AXIS_TOL = 0.035          # ~2 deg: pipe counts as horizontal / vertical
+NEAR_SAME_MM = 40.0       # paper mm: a short pipe is skipped only when a
+                          # tag of the same system + size is this close
+ALIGN_REACH_MM = 150.0    # paper mm: parallel pipes this close get their
+                          # tags lined up
 
 
 class Options(object):
     def __init__(self):
         self.min_length_mm = 300.0   # shortest visible segment to tag (model)
-        self.gap_mm = 0.8            # clear space around a tag (paper mm)
+        self.offset_mm = 0.5         # pipe surface -> tag edge (paper mm)
+        self.gap_mm = 0.8            # clear space between tags (paper mm)
         self.per_segment = False     # True = tag every segment, not per run
-        self.leaders = True          # allow leader positions further away
+        self.leaders = False         # allow leader positions further away
+        self.avoid_link = True       # keep tags off linked-model elements
         self.follow_pipe = True      # rotate tags with the pipe direction
         self.stack = True            # stacked column for parallel racks
         self.skip_short = True       # skip pipes shorter than their tag
@@ -84,8 +95,9 @@ class ViewFrame(object):
         """Paper millimetres -> model feet at this view's scale."""
         return mm * MM * self.scale
 
-    def box(self, bb):
-        """BoundingBoxXYZ -> (u0, v0, u1, v1) in view coordinates."""
+    def box(self, bb, xf=None):
+        """BoundingBoxXYZ -> (u0, v0, u1, v1) in view coordinates.
+        xf: extra Transform applied after the box's own (e.g. a link's)."""
         if bb is None:
             return None
         t = bb.Transform
@@ -96,6 +108,8 @@ class ViewFrame(object):
                     p = DB.XYZ(x, y, z)
                     if t is not None and not t.IsIdentity:
                         p = t.OfPoint(p)
+                    if xf is not None:
+                        p = xf.OfPoint(p)
                     a, b = self.uv(p)
                     us.append(a)
                     vs.append(b)
@@ -229,8 +243,13 @@ class Obstacles(object):
                max(a[0], b[0]) + r, max(a[1], b[1]) + r)
         self._add(("seg", a, b, r, owner), box)
 
-    def cost(self, box):
-        """0 when the box is clear; otherwise grows with the overlap."""
+    def __len__(self):
+        return len(self.items)
+
+    def cost(self, box, skip=None):
+        """0 when the box is clear; otherwise grows with the overlap.
+        Items owned by `skip` (e.g. the tag's own pipe) are ignored: the
+        candidate geometry already keeps the tag off its own pipe."""
         seen = set()
         total = 0.0
         area = max((box[2] - box[0]) * (box[3] - box[1]), 1e-9)
@@ -240,6 +259,8 @@ class Obstacles(object):
                     continue
                 seen.add(idx)
                 it = self.items[idx]
+                if skip is not None and it[-1] == skip:
+                    continue
                 if it[0] == "box":
                     ov = box_overlap(box, it[1])
                     if ov > 0:
@@ -386,6 +407,147 @@ def inline_boxes(doc, view, frame):
 
 
 # --------------------------------------------------------------------------
+# Linked model (soft obstacles)
+# --------------------------------------------------------------------------
+LINK_CATS = (DB.BuiltInCategory.OST_Walls,
+             DB.BuiltInCategory.OST_Doors,
+             DB.BuiltInCategory.OST_Windows,
+             DB.BuiltInCategory.OST_Furniture,
+             DB.BuiltInCategory.OST_FurnitureSystems,
+             DB.BuiltInCategory.OST_Casework,
+             DB.BuiltInCategory.OST_PlumbingFixtures,
+             DB.BuiltInCategory.OST_Columns,
+             DB.BuiltInCategory.OST_StructuralColumns,
+             DB.BuiltInCategory.OST_SpecialityEquipment)
+
+DEFAULT_RANGE_FT = 15.0     # view-range height when the top is "Unlimited"
+
+
+def _plane_z(doc, vr, plane):
+    lvl = doc.GetElement(vr.GetLevelId(plane))
+    if not isinstance(lvl, DB.Level):
+        return None             # Unlimited / Level Above / unset
+    return lvl.ProjectElevation + vr.GetOffset(plane)
+
+
+def view_z_band(doc, view):
+    """(z low, z high) of a plan's view range (bottom to top clip), or None
+    for sections/elevations or when it cannot be read."""
+    if not isinstance(view, DB.ViewPlan):
+        return None
+    try:
+        vr = view.GetViewRange()
+        lo = _plane_z(doc, vr, DB.PlanViewPlane.BottomClipPlane)
+        hi = _plane_z(doc, vr, DB.PlanViewPlane.TopClipPlane)
+    except Exception:
+        return None
+    if lo is None:
+        return None
+    if hi is None or hi <= lo:
+        hi = lo + DEFAULT_RANGE_FT
+    return (lo, hi)
+
+
+def _link_outline(pts, pad, zband, inv):
+    """Outline in link coordinates covering the host points (+ pad), with
+    Z limited to the plan's view range when there is one."""
+    xs = [p.X for p in pts]
+    ys = [p.Y for p in pts]
+    zs = [p.Z for p in pts]
+    lo = [min(xs) - pad, min(ys) - pad, min(zs) - pad]
+    hi = [max(xs) + pad, max(ys) + pad, max(zs) + pad]
+    if zband is not None:
+        lo[2], hi[2] = zband
+    us, vs, ws = [], [], []
+    for x in (lo[0], hi[0]):
+        for y in (lo[1], hi[1]):
+            for z in (lo[2], hi[2]):
+                q = inv.OfPoint(DB.XYZ(x, y, z))
+                us.append(q.X)
+                vs.append(q.Y)
+                ws.append(q.Z)
+    return DB.Outline(DB.XYZ(min(us), min(vs), min(ws)),
+                      DB.XYZ(max(us), max(vs), max(ws)))
+
+
+# Wall Location Line values: 2 = Finish Face Exterior, 3 = Finish Face
+# Interior. Core lines (1, 4, 5) are treated as the centreline (close enough
+# for a soft obstacle).
+_WALL_SHIFT = {2: -1.0, 3: 1.0}
+
+
+def _wall_segments(wall, xf, frame):
+    """[(a, b, r)] in view coordinates for a wall's centreline (the location
+    line moved to the middle of the wall), r = half the wall width."""
+    loc = wall.Location
+    if not isinstance(loc, DB.LocationCurve):
+        return []
+    try:
+        width = wall.Width
+    except Exception:
+        return []
+    move = None
+    try:
+        key = wall.get_Parameter(BIC.WALL_KEY_REF_PARAM).AsInteger()
+        sign = _WALL_SHIFT.get(key)
+        if sign is not None:
+            # Orientation = exterior side, already accounts for Flipped.
+            move = wall.Orientation.Multiply(sign * 0.5 * width)
+    except Exception:
+        move = None
+    r = max(0.5 * width, frame.paper(0.5))     # curtain walls: ~0 width
+    pts = []
+    for p in loc.Curve.Tessellate():
+        if move is not None:
+            p = p.Add(move)
+        pts.append(frame.uv(xf.OfPoint(p)))
+    return [(pts[i], pts[i + 1], r) for i in range(len(pts) - 1)]
+
+
+def link_obstacles(doc, view, frame, pts, pad):
+    """Obstacles for the linked models visible in `view`, near the host
+    points `pts` (pipe ends, model coordinates) within `pad` feet.
+
+    Elements are bounding boxes, except walls in plans, which are their
+    location line with half the wall width. Nested links are ignored.
+    Returns (Obstacles, element count)."""
+    obs = Obstacles(frame.paper(20.0))
+    if not pts:
+        return obs, 0
+    zband = view_z_band(doc, view)
+    walls_as_lines = isinstance(view, DB.ViewPlan)
+    count = 0
+    links = (DB.FilteredElementCollector(doc, view.Id)
+             .OfClass(DB.RevitLinkInstance))
+    for link in links:
+        try:
+            ldoc = link.GetLinkDocument()
+        except Exception:
+            ldoc = None
+        if ldoc is None:
+            continue                    # unloaded
+        xf = link.GetTotalTransform()
+        filt = DB.BoundingBoxIntersectsFilter(
+            _link_outline(pts, pad, zband, xf.Inverse))
+        for cat in LINK_CATS:
+            els = (DB.FilteredElementCollector(ldoc).OfCategory(cat)
+                   .WhereElementIsNotElementType().WherePasses(filt))
+            for el in els:
+                if walls_as_lines and isinstance(el, DB.Wall):
+                    segs = _wall_segments(el, xf, frame)
+                    if segs:
+                        for a, b, r in segs:
+                            obs.add_seg(a, b, r)
+                        count += 1
+                        continue
+                b = frame.box(el.get_BoundingBox(None), xf)
+                if b is not None:
+                    obs.add_box(b)
+                    count += 1
+    return obs, count
+
+
+# --------------------------------------------------------------------------
 # Segments and runs
 # --------------------------------------------------------------------------
 class Segment(object):
@@ -511,13 +673,15 @@ class Placed(object):
         self.run_len = run_len
         self.leader = False
         self.kind = None          # "beside" / "leader" / "stack"
+        self.over_link = False    # sits over a linked-model element
+        self.forced = False       # short, tagged as the only one of its size
         self.box = None
 
 
 class Cand(object):
     """One possible spot for one tag (all in view coordinates)."""
     __slots__ = ("box", "t", "anchor", "elbow", "segs", "pref", "kind",
-                 "variant", "fixed", "ext", "native")
+                 "variant", "fixed", "soft", "ext", "native")
 
     def __init__(self, box, t, anchor, pref, kind, segs=(), elbow=None,
                  variant=None):
@@ -530,6 +694,7 @@ class Cand(object):
         self.kind = kind
         self.variant = variant    # (rack id, variant id) for stack slots
         self.fixed = 0.0          # cost against existing things
+        self.soft = 0.0           # cost against the linked model
         self.ext = None           # bbox of box + leader segs
         self.native = False       # Revit's own spot (origin on the pipe)
 
@@ -541,10 +706,12 @@ class Cand(object):
 class Label(object):
     """A tag being placed: its run, its measured size and its candidates."""
 
-    def __init__(self, run, tag_type_id):
+    def __init__(self, run, tag_type_id, short=None):
         self.run = run
         self.seg = run[0]
         self.tag_type_id = tag_type_id
+        self.short = short        # why it could be skipped as short, or None
+        self.forced = False       # short, but the only one of its size near
         self.tag = None
         self.rel = None           # tag box relative to its head point
         self.cands = []
@@ -566,7 +733,13 @@ def pipe_frame(seg):
     """(d, n): pipe direction pointing right (or up), normal pointing up
     (or left)."""
     d = seg.direction()
-    if d[0] < -1e-9 or (abs(d[0]) <= 1e-9 and d[1] < 0):
+    # Near-vertical pipes (within AXIS_TOL) always point up, so parallel
+    # drops drawn a hair off axis still share one direction.
+    if abs(d[0]) <= AXIS_TOL:
+        flip = d[1] < 0
+    else:
+        flip = d[0] < 0
+    if flip:
         d = (-d[0], -d[1])
     return d, (-d[1], d[0])
 
@@ -704,10 +877,23 @@ def measure_tags(doc, view, frame, labels):
                 w, h = frame.paper(25.0), frame.paper(3.5)
                 lb.rel = (-0.5 * w, -0.5 * h, 0.5 * w, 0.5 * h)
     for lb in live:
+        _attach_leader(lb.tag)      # never leave a tag in Free mode
         try:
             lb.tag.HasLeader = False
         except Exception:
             pass
+
+
+def _attach_leader(tag):
+    """Leader end attached to the pipe (moves with it), never Free.
+    Needs HasLeader = True."""
+    att = DB.LeaderEndCondition.Attached
+    try:
+        if (tag.LeaderEndCondition != att and
+                tag.CanLeaderEndConditionBeAssigned(att)):
+            tag.LeaderEndCondition = att
+    except Exception:
+        pass
 
 
 def _read_rel(view, frame, lb):
@@ -719,6 +905,53 @@ def _read_rel(view, frame, lb):
     return True
 
 
+def seg_dist(s1, s2):
+    """Distance in the view between the visible parts of two Segments."""
+    (a, b), (c, d) = s1.vis, s2.vis
+    if segs_cross(a, b, c, d):
+        return 0.0
+    return min(_pt_seg_dist(a[0], a[1], c[0], c[1], d[0], d[1]),
+               _pt_seg_dist(b[0], b[1], c[0], c[1], d[0], d[1]),
+               _pt_seg_dist(c[0], c[1], a[0], a[1], b[0], b[1]),
+               _pt_seg_dist(d[0], d[1], a[0], a[1], b[0], b[1]))
+
+
+def keep_lone_sizes(doc, frame, labels, opts, tagged_segs=()):
+    """Apply the "short pipe" skips, except that every system + size keeps
+    at least one tag in each area: a short run is skipped only when a run
+    of the same system and size, tagged (now or already), is within
+    NEAR_SAME_MM (paper). Of several short ones together, the longest is
+    tagged. Returns (labels to tag, [Placed SKIP])."""
+    gap = frame.paper(opts.gap_mm)
+    for lb in labels:
+        tag_extents(lb)
+        if (lb.short is None and opts.skip_short and
+                lb.seg.length < lb.ext_d + 2 * gap):
+            lb.short = u"pipe shorter than its tag"
+    near = frame.paper(NEAR_SAME_MM)
+    keep = [lb for lb in labels if lb.short is None]
+    refs = [s for s in tagged_segs if s.vis is not None]
+    refs += [lb.seg for lb in keep]
+    shorts = sorted([lb for lb in labels if lb.short is not None],
+                    key=lambda x: -x.seg.length)
+    skipped = []
+    for lb in shorts:
+        if any(r.key == lb.seg.key and seg_dist(r, lb.seg) < near
+               for r in refs):
+            try:
+                doc.Delete(lb.tag.Id)
+            except Exception:
+                pass
+            skipped.append(Placed(lb.seg, Placed.SKIP,
+                                  lb.short + u" (same size tagged nearby)",
+                                  None, len(lb.run)))
+        else:
+            lb.forced = True
+            keep.append(lb)
+            refs.append(lb.seg)
+    return keep, skipped
+
+
 # ---- 2. candidates -------------------------------------------------------------
 def native_clear(rel, n, half):
     """True when a tag whose head sits on the pipe centreline keeps its box
@@ -726,6 +959,18 @@ def native_clear(rel, n, half):
     across = [rel[0] * n[0] + rel[1] * n[1], rel[0] * n[0] + rel[3] * n[1],
               rel[2] * n[0] + rel[1] * n[1], rel[2] * n[0] + rel[3] * n[1]]
     return min(across) >= half or max(across) <= -half
+
+
+def native_gap(rel, n, half):
+    """Clear distance between the pipe surface and the label at Revit's own
+    spot, or None when the label touches the pipe."""
+    across = [rel[0] * n[0] + rel[1] * n[1], rel[0] * n[0] + rel[3] * n[1],
+              rel[2] * n[0] + rel[1] * n[1], rel[2] * n[0] + rel[3] * n[1]]
+    if min(across) >= half:
+        return min(across) - half
+    if max(across) <= -half:
+        return -max(across) - half
+    return None
 
 
 def tag_extents(lb):
@@ -737,23 +982,28 @@ def tag_extents(lb):
     lb.ext_n = abs(lb.n[0]) * w + abs(lb.n[1]) * h
 
 
-def beside_candidates(lb, gap, leaders):
-    """Slider positions just beside the pipe, then further out with a
-    leader. Tags never sit on their own pipe."""
+def beside_candidates(lb, offset, leaders, tol):
+    """Slider positions just beside the pipe (`offset` from its surface),
+    then further out with a leader. Tags never sit on their own pipe."""
     seg = lb.seg
     d, n = lb.d, lb.n
     out = []
     # Revit's own spot: tag origin on the pipe centreline, label where the
     # tag family puts it (e.g. just above the pipe). Only when that label
-    # clears the pipe; some families centre the label on the origin.
-    if native_clear(lb.rel, n, seg.half):
+    # clears the pipe at (about) the distance the user asked for; some
+    # families centre the label on the origin.
+    ngap = native_gap(lb.rel, n, seg.half)
+    if ngap is not None and abs(ngap - offset) <= tol:
         for t in ALONG:
             a = _vis_uv(seg, t)
             pref = PREF_ALONG * abs(t - 0.5) * 2
             cand = Cand(shift(lb.rel, a[0], a[1]), t, a, pref, "beside")
             cand.native = True
             out.append(cand)
-    near = seg.half + gap + 0.5 * lb.ext_n
+    near = seg.half + offset + 0.5 * lb.ext_n
+    # A negative offset may eat the label padding, but the tag box never
+    # crosses the pipe centreline (that would swap the sides).
+    near = max(near, 0.5 * lb.ext_n)
     for t in ALONG:
         a = _vis_uv(seg, t)
         for side in (1, -1):
@@ -818,7 +1068,7 @@ def find_racks(labels, gap):
     return [g for g in groups.values() if len(g) >= 2]
 
 
-def stack_candidates(labels, rack, rack_id, frame, gap):
+def stack_candidates(labels, rack, rack_id, frame, gap, offset):
     """Slots of a stacked column beside the rack, one per tag, with
     staircase leaders that never cross each other:
 
@@ -849,7 +1099,7 @@ def stack_candidates(labels, rack, rack_id, frame, gap):
             for f in (0.5, 0.25, 0.75):
                 s_c = lo + f * (hi - lo)
                 x0 = s_c + tau * step
-                level = edge + gap
+                level = edge + offset
                 for k, i in enumerate(order):
                     lb = labels[i]
                     q = level + 0.5 * lb.ext_n
@@ -875,32 +1125,44 @@ def stack_candidates(labels, rack, rack_id, frame, gap):
     return out
 
 
-def build_candidates(labels, frame, obstacles, opts):
+def build_candidates(labels, frame, obstacles, opts, soft=None):
+    """soft: optional Obstacles (linked model), weighted W_LINK and kept
+    apart from the hard cost so it never flags a tag for a check."""
     gap = frame.paper(opts.gap_mm)
+    offset = frame.paper(opts.offset_mm)
     m_fixed = 0.45 * gap
+    if soft is not None and not len(soft):
+        soft = None
     for lb in labels:
         tag_extents(lb)
-        lb.cands = beside_candidates(lb, gap, opts.leaders)
+        lb.cands = beside_candidates(lb, offset, opts.leaders,
+                                     frame.paper(0.3))
 
     racks = find_racks(labels, gap) if opts.stack else []
     for rid, rack in enumerate(racks):
         for i, cands in stack_candidates(labels, rack, rid, frame,
-                                         gap).items():
+                                         gap, offset).items():
             labels[i].cands.extend(cands)
             labels[i].rack = rid
 
+    def score(lb, c):
+        # The family's own offset from the pipe is trusted as is.
+        fixed = W_FIXED * obstacles.cost(
+            c.box if c.native else grow(c.box, m_fixed), skip=lb.seg.id)
+        for a, b in c.segs:
+            fixed += W_FIXED * obstacles.leader_hits(a, b)
+        if frame.crop is not None and not inside(c.box, frame.crop):
+            fixed += W_CROP
+        c.fixed = fixed
+        c.soft = 0.0
+        if soft is not None:
+            c.soft = min(SOFT_CAP, W_LINK * soft.cost(c.box))
+        c.ext = _extent(c.box, c.segs, gap)
+
     for lb in labels:
         for c in lb.cands:
-            # The family's own offset from the pipe is trusted as is.
-            fixed = W_FIXED * obstacles.cost(
-                c.box if c.native else grow(c.box, m_fixed))
-            for a, b in c.segs:
-                fixed += W_FIXED * obstacles.leader_hits(a, b)
-            if frame.crop is not None and not inside(c.box, frame.crop):
-                fixed += W_CROP
-            c.fixed = fixed
-            c.ext = _extent(c.box, c.segs, gap)
-    return racks
+            score(lb, c)
+    return score
 
 
 # ---- 3. choose: greedy + simulated annealing --------------------------------
@@ -965,7 +1227,7 @@ class Solver(object):
                 if conflicts(c, self.labels[j].cand, self.m)]
 
     def own_cost(self, c):
-        return c.fixed + c.pref
+        return c.fixed + c.soft + c.pref
 
     def _set_conf(self, j, val):
         self.conf[j] = val
@@ -1144,20 +1406,146 @@ def solve(labels, frame, opts, cancelled=None):
     return solver
 
 
+# ---- 3b. line up tags of parallel pipes -----------------------------------
+def _center(box):
+    return (0.5 * (box[0] + box[2]), 0.5 * (box[1] + box[3]))
+
+
+def _slide(lb, c, delta):
+    """Copy of beside candidate c moved `delta` along its pipe, or None when
+    its anchor would leave the visible pipe."""
+    du, dv = delta * lb.d[0], delta * lb.d[1]
+    anchor = (c.anchor[0] + du, c.anchor[1] + dv)
+    t = _t_of(lb.seg, _dot(anchor, lb.d), lb.d)
+    if t is None:
+        return None
+    new = Cand(shift(c.box, du, dv), t, anchor, c.pref, c.kind)
+    new.native = c.native
+    return new
+
+
+def align_groups(labels, reach):
+    """Groups (2+) of labels beside parallel pipes whose spans overlap along
+    the pipe and that are at most `reach` apart across it: e.g. the drops
+    of a branch line, or a row of parallel branches."""
+    idx = [i for i, lb in enumerate(labels)
+           if lb.cand.kind == "beside" and not lb.cand.leader]
+    parent = dict((i, i) for i in idx)
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for a in range(len(idx)):
+        i = idx[a]
+        li = labels[i]
+        di, ni = li.d, li.n
+        si = sorted((_dot(li.seg.vis[0], di), _dot(li.seg.vis[1], di)))
+        pi = _dot(li.seg.vis[0], ni)
+        for j in idx[a + 1:]:
+            lj = labels[j]
+            dj = lj.d
+            if abs(di[0] * dj[1] - di[1] * dj[0]) > AXIS_TOL:
+                continue
+            if li.orient != lj.orient:
+                continue
+            sj = sorted((_dot(lj.seg.vis[0], di), _dot(lj.seg.vis[1], di)))
+            if min(si[1], sj[1]) - max(si[0], sj[0]) <= 0:
+                continue
+            if abs(_dot(lj.seg.vis[0], ni) - pi) > reach:
+                continue
+            parent[root(i)] = root(j)
+
+    groups = {}
+    for i in idx:
+        groups.setdefault(root(i), []).append(i)
+    return [g for g in groups.values() if len(g) >= 2]
+
+
+def align_rows(labels, solver, score, frame):
+    """Slide the tags of each parallel group along their pipes to one common
+    line. Each tag keeps its side and distance from the pipe; a tag that
+    would hit something new (hard obstacle or another tag) stays put. The
+    common line is the current spot of one of the tags, whichever lines up
+    the most tags."""
+    tol = frame.paper(0.5)
+    for group in align_groups(labels, frame.paper(ALIGN_REACH_MM)):
+        d = labels[group[0]].d
+        start = dict((i, labels[i].choice) for i in group)
+        pos = dict((i, _dot(_center(labels[i].cand.box), d)) for i in group)
+        targets = []
+        for i in group:
+            if all(abs(pos[i] - t) > tol for t in targets):
+                targets.append(pos[i])
+        if len(targets) < 2:
+            continue                      # already in line
+        best = None
+        for target in targets:
+            aligned, cost = 0, 0.0
+            for i in group:
+                lb = labels[i]
+                delta = target - pos[i]
+                if abs(delta) <= tol:
+                    aligned += 1
+                    continue
+                base = lb.cands[start[i]]
+                sgn = 1.0 if _dot(lb.d, d) >= 0 else -1.0
+                c = _slide(lb, base, sgn * delta)
+                if c is None:
+                    continue
+                score(lb, c)
+                if (c.fixed > base.fixed + 1e-9 or
+                        c.soft > base.soft + 1e-9):
+                    continue
+                lb.cands.append(c)
+                before = set(solver.clashes(i, lb.cand))
+                solver.move(i, len(lb.cands) - 1)
+                if not set(solver.clashes(i, c)) <= before:
+                    solver.move(i, start[i])
+                    continue
+                aligned += 1
+                cost += c.soft
+            key = (-aligned, cost)
+            if aligned >= 2 and (best is None or key < best[0]):
+                best = (key, dict((i, labels[i].choice) for i in group))
+            for i in group:
+                if labels[i].choice != start[i]:
+                    solver.move(i, start[i])
+        if best is not None:
+            for i, k in best[1].items():
+                if labels[i].choice != k:
+                    solver.move(i, k)
+
+
 # ---- 4. apply --------------------------------------------------------------------
-def apply_choice(frame, lb):
-    """Move the Revit tag to the chosen candidate."""
+def apply_choice(doc, view, frame, lb):
+    """Move the Revit tag to the chosen candidate.
+
+    Leaders are always Attached (never Free). An attached leader ends where
+    the tag was created on the pipe, so a leader tag is created again at its
+    anchor point before its head is moved out."""
     c = lb.cand
-    tag = lb.tag
     uv, pt = lb.seg.point_at(c.t)
     ref = DB.Reference(lb.seg.pipe)
     head_u = c.box[0] - lb.rel[0]
     head_v = c.box[1] - lb.rel[1]
     head = frame.to_model(pt, head_u - uv[0], head_v - uv[1])
     if c.leader:
+        new, _ = _create_tag(doc, view, lb.seg, lb.tag_type_id, pt,
+                             lb.orient or "Horizontal")
+        try:
+            doc.Delete(lb.tag.Id)
+        except Exception:
+            try:
+                doc.Delete(new.Id)          # never leave a duplicate tag
+            except Exception:
+                pass
+            raise
+        lb.tag = tag = new
         tag.HasLeader = True
-        tag.LeaderEndCondition = DB.LeaderEndCondition.Free
-        tag.SetLeaderEnd(ref, pt)
+        _attach_leader(tag)
         tag.TagHeadPosition = head
         if c.elbow is not None:
             elbow = frame.to_model(pt, c.elbow[0] - uv[0],
@@ -1167,18 +1555,23 @@ def apply_choice(frame, lb):
             except Exception:
                 pass
     else:
+        tag = lb.tag
         tag.HasLeader = False
         tag.TagHeadPosition = head
 
 
 def place_all(doc, view, frame, todo, obstacles, opts, progress=None,
-              cancelled=None):
-    """todo: [(run, tag type id)]. Returns [Placed]."""
+              cancelled=None, soft=None, tagged_segs=()):
+    """todo: [(run, tag type id, short reason or None)].
+    soft: optional linked-model Obstacles.
+    tagged_segs: Segments of runs that already carry their tag (a short pipe
+    next to one of the same size may be skipped).
+    Returns [Placed]."""
     def step(i, msg):
         if progress is not None:
             progress(i, msg)
 
-    labels = [Label(run, tid) for run, tid in todo]
+    labels = [Label(*item) for item in todo]
     step(1, u"Creating tags")
     create_tags(doc, view, labels, opts)
     results = [Placed(lb.seg, Placed.ERROR, lb.error, None, len(lb.run))
@@ -1188,43 +1581,33 @@ def place_all(doc, view, frame, todo, obstacles, opts, progress=None,
     step(2, u"Measuring tags")
     measure_tags(doc, view, frame, labels)
 
-    if opts.skip_short:
-        gap = frame.paper(opts.gap_mm)
-        keep = []
-        for lb in labels:
-            tag_extents(lb)
-            if lb.seg.length < lb.ext_d + 2 * gap:
-                try:
-                    doc.Delete(lb.tag.Id)
-                except Exception:
-                    pass
-                results.append(Placed(lb.seg, Placed.SKIP,
-                                      u"pipe shorter than its tag", None,
-                                      len(lb.run)))
-            else:
-                keep.append(lb)
-        labels = keep
+    labels, skipped = keep_lone_sizes(doc, frame, labels, opts, tagged_segs)
+    results.extend(skipped)
 
     step(3, u"Finding spots")
-    build_candidates(labels, frame, obstacles, opts)
+    score = build_candidates(labels, frame, obstacles, opts, soft)
 
     step(4, u"Arranging tags")
     solver = solve(labels, frame, opts, cancelled)
+    align_rows(labels, solver, score, frame)
 
     step(5, u"Moving tags")
     planned = []
     for idx, lb in enumerate(labels):
-        res = Placed(lb.seg, Placed.OK, u"", lb.tag, len(lb.run))
+        res = Placed(lb.seg, Placed.OK, u"", None, len(lb.run))
         res.orient = lb.orient
         res.note = lb.error           # e.g. orientation refused
         res.kind = lb.cand.kind
         res.leader = lb.cand.leader
         res.box = lb.cand.box
+        res.over_link = lb.cand.soft > 0
+        res.forced = lb.forced
         try:
-            apply_choice(frame, lb)
+            apply_choice(doc, view, frame, lb)
         except Exception as ex:
             res.status = Placed.OVERLAP
             res.detail = u"could not set the leader: {}".format(_msg(ex))
+        res.tag = lb.tag                  # leader tags are re-created
         if solver.conf[idx] > 0:
             res.status = Placed.OVERLAP
             res.detail = u"no clear spot - overlaps another new tag"
@@ -1253,6 +1636,21 @@ def place_all(doc, view, frame, todo, obstacles, opts, progress=None,
         if abs(real[0] - want[0]) > tol or abs(real[1] - want[1]) > tol:
             res.status = Placed.OVERLAP
             res.detail = u"Revit moved the tag off its planned spot - check"
+            continue
+        if not lb.cand.leader:
+            continue
+        # GetLeaderEnd only works for Free leaders. Revit's box of a tag
+        # covers its leader, so an attached end that landed elsewhere on the
+        # pipe shows up as a box sticking out of the planned tag + leader.
+        try:
+            real_box = frame.box(lb.tag.get_BoundingBox(view))
+        except Exception:
+            real_box = None
+        if real_box is None:
+            continue
+        if not inside(real_box, grow(lb.cand.ext, tol)):
+            res.status = Placed.OVERLAP
+            res.detail = u"attached leader ends off its planned spot - check"
     return results
 
 

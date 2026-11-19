@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Modal window of Smart Tag: pick a pipe tag type for every piping system
+"""Modal window of Pipe Smart Tag: pick a pipe tag type for every piping system
 found, plus a few placement options.
 
 Like the Advanced Filter dialog, the window only holds plain data (strings
@@ -22,12 +22,17 @@ XAML = os.path.join(os.path.dirname(__file__), "smarttag_dialog.xaml")
 SKIP = u"<Skip>"
 
 
-def _parse(text, fallback):
+def _parse(text, fallback, lowest=0.0):
     try:
         val = float((text or u"").replace(u",", u".").strip())
-        return val if val >= 0 else fallback
+        return val if val >= lowest else fallback
     except ValueError:
         return fallback
+
+
+# A negative distance pulls the tag into the empty padding Revit keeps
+# around a tag label, so the text itself gets closer to the pipe.
+MIN_OFFSET_MM = -3.0
 
 
 class SmartTagDialog(forms.WPFWindow):
@@ -54,7 +59,9 @@ class SmartTagDialog(forms.WPFWindow):
             self._add_row(name, count, pick)
 
         self.MinLengthBox.Text = u"{:g}".format(opts.min_length_mm)
+        self.OffsetBox.Text = u"{:g}".format(opts.offset_mm)
         self.GapBox.Text = u"{:g}".format(opts.gap_mm)
+        self.LinkCheck.IsChecked = opts.avoid_link
         self.PerRunCheck.IsChecked = not opts.per_segment
         self.LeaderCheck.IsChecked = opts.leaders
         self.FollowCheck.IsChecked = opts.follow_pipe
@@ -66,7 +73,7 @@ class SmartTagDialog(forms.WPFWindow):
             total, len(systems), u"" if len(systems) == 1 else u"s")
         if dry_run:
             self.TagButton.Content = u"Report (dry run)"
-            self.Title = u"Smart Tag - Pipes (dry run)"
+            self.Title = u"Pipe Smart Tag_V1.0 (dry run)"
 
         self.TagButton.Click += self._on_tag
         self.CancelButton.Click += lambda s, a: self.Close()
@@ -108,7 +115,9 @@ class SmartTagDialog(forms.WPFWindow):
             return
         o = self.opts
         o.min_length_mm = _parse(self.MinLengthBox.Text, o.min_length_mm)
+        o.offset_mm = _parse(self.OffsetBox.Text, o.offset_mm, MIN_OFFSET_MM)
         o.gap_mm = _parse(self.GapBox.Text, o.gap_mm)
+        o.avoid_link = bool(self.LinkCheck.IsChecked)
         o.per_segment = not bool(self.PerRunCheck.IsChecked)
         o.leaders = bool(self.LeaderCheck.IsChecked)
         o.follow_pipe = bool(self.FollowCheck.IsChecked)
