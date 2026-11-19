@@ -98,7 +98,8 @@ TOOLS = [
         ("Pipe Smart Tag", "Annotate", "Pipe Smart Tag"),
     ]),
     ("Fire", [
-        ("Size Pipes", "Fire", "Size Sprinkler Pipes"),
+        ("Distribute", "Fire", "Distribute Sprinklers"),
+        ("Pipe & Size", "Fire", "Pipe and Size Sprinklers"),
     ]),
 ]
 

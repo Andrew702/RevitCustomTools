@@ -1,0 +1,603 @@
+{
+ "project": {
+  "name": "Example 32-storey office tower",
+  "units": "m"
+ },
+ "system": {
+  "material": "steel_mixed",
+  "floor_assembly_loss_psi": 5.0,
+  "safety_margin_psi": 5.0
+ },
+ "costs": {
+  "currency": "USD"
+ },
+ "supply": {
+  "type": "pump",
+  "suction_static_psi": 4.0,
+  "elevation": -7.0,
+  "riser_size_in": 6.0,
+  "riser_horizontal_ft": 80
+ },
+ "standpipes": {
+  "count": 2
+ },
+ "highrise": {
+  "budgets_psi": [
+   30,
+   40,
+   50,
+   65,
+   80
+  ]
+ },
+ "optimization": {
+  "ga_seconds": 8
+ },
+ "floor_types": {
+  "parking": {
+   "ceiling_height": 3.0,
+   "riser": [
+    22,
+    21
+   ],
+   "rooms": [
+    {
+     "name": "Parking A",
+     "polygon": [
+      [
+       0,
+       0
+      ],
+      [
+       60,
+       0
+      ],
+      [
+       60,
+       15
+      ],
+      [
+       0,
+       15
+      ]
+     ]
+    },
+    {
+     "name": "Parking B",
+     "polygon": [
+      [
+       0,
+       30
+      ],
+      [
+       60,
+       30
+      ],
+      [
+       60,
+       45
+      ],
+      [
+       0,
+       45
+      ]
+     ]
+    },
+    {
+     "name": "Parking C",
+     "polygon": [
+      [
+       0,
+       15
+      ],
+      [
+       20,
+       15
+      ],
+      [
+       20,
+       30
+      ],
+      [
+       0,
+       30
+      ]
+     ]
+    },
+    {
+     "name": "Parking D",
+     "polygon": [
+      [
+       40,
+       15
+      ],
+      [
+       60,
+       15
+      ],
+      [
+       60,
+       30
+      ],
+      [
+       40,
+       30
+      ]
+     ]
+    },
+    {
+     "name": "Pump room",
+     "polygon": [
+      [
+       20,
+       15
+      ],
+      [
+       28,
+       15
+      ],
+      [
+       28,
+       22
+      ],
+      [
+       20,
+       22
+      ]
+     ]
+    },
+    {
+     "name": "Water tank room",
+     "polygon": [
+      [
+       28,
+       15
+      ],
+      [
+       40,
+       15
+      ],
+      [
+       40,
+       22
+      ],
+      [
+       28,
+       22
+      ]
+     ]
+    },
+    {
+     "name": "Stair A",
+     "polygon": [
+      [
+       20,
+       22
+      ],
+      [
+       24,
+       22
+      ],
+      [
+       24,
+       30
+      ],
+      [
+       20,
+       30
+      ]
+     ]
+    },
+    {
+     "name": "Lift shaft",
+     "polygon": [
+      [
+       24,
+       22
+      ],
+      [
+       30,
+       22
+      ],
+      [
+       30,
+       30
+      ],
+      [
+       24,
+       30
+      ]
+     ]
+    },
+    {
+     "name": "Lift lobby",
+     "polygon": [
+      [
+       30,
+       22
+      ],
+      [
+       40,
+       22
+      ],
+      [
+       40,
+       30
+      ],
+      [
+       30,
+       30
+      ]
+     ]
+    }
+   ]
+  },
+  "retail": {
+   "ceiling_height": 4.5,
+   "riser": [
+    15.5,
+    9.1
+   ],
+   "rooms": [
+    {
+     "name": "Stair A",
+     "polygon": [
+      [
+       14,
+       10
+      ],
+      [
+       17,
+       10
+      ],
+      [
+       17,
+       20
+      ],
+      [
+       14,
+       20
+      ]
+     ]
+    },
+    {
+     "name": "Lift shaft",
+     "polygon": [
+      [
+       17,
+       14
+      ],
+      [
+       23,
+       14
+      ],
+      [
+       23,
+       20
+      ],
+      [
+       17,
+       20
+      ]
+     ]
+    },
+    {
+     "name": "Lift lobby",
+     "polygon": [
+      [
+       17,
+       10
+      ],
+      [
+       23,
+       10
+      ],
+      [
+       23,
+       14
+      ],
+      [
+       17,
+       14
+      ]
+     ]
+    },
+    {
+     "name": "Riser shaft",
+     "polygon": [
+      [
+       23,
+       10
+      ],
+      [
+       25,
+       10
+      ],
+      [
+       25,
+       15
+      ],
+      [
+       23,
+       15
+      ]
+     ]
+    },
+    {
+     "name": "Electrical room",
+     "polygon": [
+      [
+       25,
+       10
+      ],
+      [
+       28,
+       10
+      ],
+      [
+       28,
+       15
+      ],
+      [
+       25,
+       15
+      ]
+     ]
+    },
+    {
+     "name": "Toilets",
+     "polygon": [
+      [
+       23,
+       15
+      ],
+      [
+       28,
+       15
+      ],
+      [
+       28,
+       20
+      ],
+      [
+       23,
+       20
+      ]
+     ]
+    },
+    {
+     "name": "Corridor S",
+     "polygon": [
+      [
+       12.2,
+       8.2
+      ],
+      [
+       29.8,
+       8.2
+      ],
+      [
+       29.8,
+       10
+      ],
+      [
+       12.2,
+       10
+      ]
+     ]
+    },
+    {
+     "name": "Corridor N",
+     "polygon": [
+      [
+       12.2,
+       20
+      ],
+      [
+       29.8,
+       20
+      ],
+      [
+       29.8,
+       21.8
+      ],
+      [
+       12.2,
+       21.8
+      ]
+     ]
+    },
+    {
+     "name": "Corridor W",
+     "polygon": [
+      [
+       12.2,
+       10
+      ],
+      [
+       14,
+       10
+      ],
+      [
+       14,
+       20
+      ],
+      [
+       12.2,
+       20
+      ]
+     ]
+    },
+    {
+     "name": "Corridor E",
+     "polygon": [
+      [
+       28,
+       10
+      ],
+      [
+       29.8,
+       10
+      ],
+      [
+       29.8,
+       20
+      ],
+      [
+       28,
+       20
+      ]
+     ]
+    },
+    {
+     "name": "Retail unit 1",
+     "polygon": [
+      [
+       0,
+       0
+      ],
+      [
+       42,
+       0
+      ],
+      [
+       42,
+       8.2
+      ],
+      [
+       0,
+       8.2
+      ]
+     ]
+    },
+    {
+     "name": "Retail unit 2",
+     "polygon": [
+      [
+       0,
+       21.8
+      ],
+      [
+       42,
+       21.8
+      ],
+      [
+       42,
+       30
+      ],
+      [
+       0,
+       30
+      ]
+     ]
+    },
+    {
+     "name": "Main lobby",
+     "polygon": [
+      [
+       0,
+       8.2
+      ],
+      [
+       12.2,
+       8.2
+      ],
+      [
+       12.2,
+       21.8
+      ],
+      [
+       0,
+       21.8
+      ]
+     ]
+    },
+    {
+     "name": "Restaurant dining",
+     "polygon": [
+      [
+       29.8,
+       8.2
+      ],
+      [
+       42,
+       8.2
+      ],
+      [
+       42,
+       15
+      ],
+      [
+       29.8,
+       15
+      ]
+     ]
+    },
+    {
+     "name": "Restaurant kitchen",
+     "polygon": [
+      [
+       29.8,
+       15
+      ],
+      [
+       42,
+       15
+      ],
+      [
+       42,
+       21.8
+      ],
+      [
+       29.8,
+       21.8
+      ]
+     ]
+    }
+   ]
+  },
+  "office": {
+   "ceiling_height": 2.8,
+   "riser": [
+    15.5,
+    9.1
+   ],
+   "dxf": "typical_office.dxf",
+   "dxf_options": {
+    "room_layers": [
+     "A-AREA"
+    ],
+    "label_layers": [
+     "A-AREA-IDEN"
+    ]
+   }
+  }
+ },
+ "floors": [
+  {
+   "name": "B2",
+   "type": "parking",
+   "elevation": -7.0
+  },
+  {
+   "name": "B1",
+   "type": "parking",
+   "elevation": -3.5
+  },
+  {
+   "name": "GF",
+   "type": "retail",
+   "elevation": 0.0
+  },
+  {
+   "repeat": {
+    "type": "office",
+    "prefix": "L",
+    "from": 1,
+    "to": 29,
+    "start_elevation": 5.0,
+    "floor_height": 3.6
+   }
+  }
+ ]
+}

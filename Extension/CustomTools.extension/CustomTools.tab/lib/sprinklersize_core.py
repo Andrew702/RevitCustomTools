@@ -1,20 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Core logic for the "Size Sprinkler Pipes" button.
+"""Network walk and size application shared by "Pipe & Size Sprinklers".
 
-Sizes the fire-protection pipes visible in the active view by the NFPA 13
-Ordinary Hazard pipe schedule (steel pipe, Table 19.3.2.2.1): the size of a
-pipe depends on how many sprinklers it feeds downstream.
+- build_network / components: walk a pipe network through its connectors
+  (pipes, fittings, accessories, sprinklers);
+- available_sizes_mm / pick_available / pipe_diameter_mm: pipe sizes;
+- apply_plan: set new diameters, resize the fittings to their pipes and slide
+  reducers that sit against a fitting (one undo step);
+- make_plan: the older NFPA 13 Ordinary Hazard pipe-schedule sizing of a
+  view (kept for reference; Pipe & Size uses sprinklerhydro_core).
 
-How the flow direction is found: the pipe network is walked through its
-connectors (pipes, fittings, accessories, sprinklers). The LARGEST pipe of
-each connected network is taken as the feed end, and a spanning tree is
-grown from it. Sprinklers below a pipe in that tree are the ones it feeds.
-Networks with loops (grids) cannot be sized this way and are reported.
-
-Pipes that feed more than 100 sprinklers are outside the schedule (NFPA 13
-needs hydraulic calculations there) and are left unchanged and listed.
-
-Python 2/3 compatible syntax. No UI here (see the pushbutton script).
+Python 2/3 compatible syntax. No UI here.
 """
 from __future__ import print_function
 
@@ -27,7 +22,8 @@ BIC = DB.BuiltInCategory
 CAT_PIPE = int(BIC.OST_PipeCurves)
 CAT_SPRINKLER = int(BIC.OST_Sprinklers)
 NETWORK_CATS = (CAT_PIPE, CAT_SPRINKLER,
-                int(BIC.OST_PipeFitting), int(BIC.OST_PipeAccessory))
+                int(BIC.OST_PipeFitting), int(BIC.OST_PipeAccessory),
+                int(BIC.OST_FlexPipeCurves))
 
 # NFPA 13 Ordinary Hazard pipe schedule (steel): (max sprinklers, nominal mm)
 #   1" 2, 1-1/4" 3, 1-1/2" 5, 2" 10, 2-1/2" 20, 3" 40, 3-1/2" 65, 4" 100
@@ -92,11 +88,14 @@ def pick_available(target_mm, sizes):
 # --------------------------------------------------------------------------
 # Network
 # --------------------------------------------------------------------------
-def _neighbours(doc, el, cache):
-    """Elements joined to `el` through its connectors (network cats only)."""
+def _neighbours(doc, el, cache, skip_conn=None):
+    """Elements joined to `el` through its connectors (network cats only),
+    never through the connector whose Id is skip_conn."""
     out = []
     for c in physical_connectors(el):
         if not c.IsConnected:
+            continue
+        if skip_conn is not None and c.Id == skip_conn:
             continue
         for r in c.AllRefs:
             owner = r.Owner
@@ -108,8 +107,10 @@ def _neighbours(doc, el, cache):
     return out
 
 
-def build_network(doc, seeds):
-    """Walk the connectors from `seeds`. Returns ({id: element},
+def build_network(doc, seeds, stop=None):
+    """Walk the connectors from `seeds`. stop: (element id int, connector
+    Id) the walk never leaves that element by (the inlet end, so nothing
+    upstream of the supply is counted). Returns ({id: element},
     {id: [neighbour ids]})."""
     elems = {}
     adj = {}
@@ -122,7 +123,8 @@ def build_network(doc, seeds):
         if k in adj:
             continue
         found = {}
-        ns = _neighbours(doc, el, found)
+        skip = stop[1] if stop is not None and stop[0] == k else None
+        ns = _neighbours(doc, el, found, skip)
         adj[k] = sorted(set(eid_int(n.Id) for n in ns))
         for n in ns:
             nk = eid_int(n.Id)
@@ -174,10 +176,12 @@ def _pick_root(elems, comp):
     return best
 
 
-def sprinklers_below(elems, adj, comp):
-    """Spanning tree from the root. Returns (root id, {id: sprinklers at or
-    below}, loop edge count)."""
-    root = _pick_root(elems, comp)
+def sprinklers_below(elems, adj, comp, root=None):
+    """Spanning tree from `root` (an element id in comp), else from the
+    largest pipe. Returns (root id, {id: sprinklers at or below}, loop edge
+    count)."""
+    if root is None or root not in comp:
+        root = _pick_root(elems, comp)
     if root is None:
         return None, {}, 0
     parent = {root: None}
@@ -235,15 +239,20 @@ class Plan(object):
         self.red_skipped = []    # (reducer, text)
 
 
-def make_plan(doc, view, only_ids=None):
+def make_plan(doc, view, only_ids=None, pipes=None):
     """Work out the new size of every fire-protection pipe in the view.
     With `only_ids` (set of ints) only those pipes are changed, but the
-    whole network is still walked so the sprinkler counts stay right."""
+    whole network is still walked so the sprinkler counts stay right.
+    With `pipes` (a list of Pipe) those are sized instead of the view's, so
+    pipes the view doesn't show are not missed."""
     plan = Plan()
-    pipes = [p for p in (DB.FilteredElementCollector(doc, view.Id)
-                         .OfCategory(BIC.OST_PipeCurves)
-                         .WhereElementIsNotElementType())
-             if isinstance(p, Pipe) and is_fire_protection(doc, p)]
+    if pipes is None:
+        pipes = [p for p in (DB.FilteredElementCollector(doc, view.Id)
+                             .OfCategory(BIC.OST_PipeCurves)
+                             .WhereElementIsNotElementType())
+                 if isinstance(p, Pipe) and is_fire_protection(doc, p)]
+    else:
+        pipes = [p for p in pipes if isinstance(p, Pipe)]
     in_view = dict((eid_int(p.Id), p) for p in pipes)
     if not pipes:
         return plan
@@ -425,6 +434,7 @@ def apply_plan(doc, plan, collector):
     from mepalign_core import start_transaction
     group = DB.TransactionGroup(doc, "Size sprinkler pipes (NFPA 13 OH)")
     group.Start()
+    t = t2 = None
     try:
         t = start_transaction(doc, "Set pipe diameters", collector)
         for ch in sorted(plan.changes, key=lambda c: -c.new_mm):
@@ -449,8 +459,19 @@ def apply_plan(doc, plan, collector):
         t2 = start_transaction(doc, "Resize fittings and reducers", collector)
         fits = resize_fittings(doc, plan)
         separate_reducers(doc, plan, fits)
-        t2.Commit()
+        if t2.Commit() != DB.TransactionStatus.Committed:
+            plan.fit_bad.append((None, u"fitting/reducer step rolled back: " +
+                                 u"; ".join(collector.errors[:2])))
         group.Assimilate()
     except Exception:
-        group.RollBack()
+        # close an open transaction first, or RollBack() on the group throws
+        # and hides the real error
+        for tx in (t2, t):
+            try:
+                if tx is not None and tx.HasStarted() and not tx.HasEnded():
+                    tx.RollBack()
+            except Exception:
+                pass
+        if group.HasStarted() and not group.HasEnded():
+            group.RollBack()
         raise

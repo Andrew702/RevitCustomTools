@@ -1,0 +1,24 @@
+title: |-
+  Distribute
+  Sprinklers V1.1
+tooltip: >-
+  Lay out pendent or upright heads inside spaces of the linked architectural
+  model, by NFPA 13 standard-spray spacing (Light, Ordinary 1/2, Extra 1/2
+  Hazard). Heads never land on walls or columns.
+
+  1) Open the floor plan of the level.
+  2) Pick the head kind, the family type, the height from the level and the
+  hazard class.
+  3) Click inside each space (Esc to finish), drag a box over rooms, trace,
+  pick walls, pick drawn lines or sketch.
+  4) Read the summary and confirm.
+
+  Right-angled spaces get the exact minimum head count, rectangle by
+  rectangle, with their rows lined up; other shapes get the best grid plus
+  extra heads for pockets. Every head is checked (S, L, area per head,
+  wall and head distances, coverage); a space that fails is reported as
+  CHECK. The hazard and coverage of each head are stored on it for Pipe &
+  Size Sprinklers. One undo step.
+
+  Shift+Click: dry run (report only, nothing changes).
+author: Andrew Hany

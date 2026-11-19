@@ -1,0 +1,29 @@
+title: |-
+  Pipe & Size
+  Sprinklers V1.1
+tooltip: >-
+  Connect free sprinkler heads to the main with branch lines, risers, drops
+  and fittings, then size the network: hydraulically (NFPA 13 design areas,
+  least-cost sizes within a pressure budget) or by the pipe schedule.
+
+  Three modes:
+  - Pipe to a main I pick: branch lines across the main you pick.
+  - Route from a riser point: the cross mains are routed from the point you
+  click, around linked lift / shaft rooms, feeding each branch line near its
+  centre; then the branch lines are piped.
+  - Size only: pick the inlet pipe of a network that is already piped.
+
+  1) Open the plan view of the level. Select the heads (or pick them after).
+  2) Set the mode, the piping and the sizing options.
+  3) Pick the main / click the riser point / pick the inlet pipe.
+  4) Read the summary and confirm. The report gives the governing design
+  area, the inlet flow and pressure (L/min, bar), hose allowance, water
+  storage and every size change. One undo step.
+
+  Heads placed by Distribute Sprinklers V1.1 carry their hazard and
+  coverage; other heads use the dialog hazard (conservative). First-pass
+  design: to be reviewed and sealed by a licensed fire protection engineer.
+
+  Shift+Click: dry run (everything is modelled, sized and calculated, then
+  rolled back).
+author: Andrew Hany

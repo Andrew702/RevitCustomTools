@@ -244,26 +244,27 @@ def pick_rectangle(sketch, min_len):
     return corners, w, h
 
 
-def _poly_prompt(view, points):
+def _poly_prompt(view, points, prefix=TITLE):
     n = len(points)
     if n == 0:
-        return u"Measure Area: click corner 1  |  Esc to cancel"
+        return u"{}: click corner 1  |  Esc to cancel".format(prefix)
     if n < 3:
         _, length = polygon_area_perimeter(view, points, closed=False)
-        return u"Measure Area: click corner {}  |  length {}  |  Esc to cancel".format(
-            n + 1, metres(length))
+        return u"{}: click corner {}  |  length {}  |  Esc to cancel".format(
+            prefix, n + 1, metres(length))
     area, perim = polygon_area_perimeter(view, points)
-    return (u"Measure Area: corner {}  |  AREA {}  |  perimeter {}  |  "
-            u"Esc or click corner 1 to finish".format(n + 1, sqm(area), metres(perim)))
+    return (u"{}: corner {}  |  AREA {}  |  perimeter {}  |  "
+            u"Esc or click corner 1 to finish".format(prefix, n + 1, sqm(area), metres(perim)))
 
 
-def pick_polyline(sketch, min_len):
-    """Returns (corners, n_clicked). corners is None if fewer than 3."""
+def pick_polyline(sketch, min_len, prefix=TITLE):
+    """Returns (corners, n_clicked). corners is None if fewer than 3.
+    prefix: status-bar prompt title (other tools reuse this)."""
     uidoc, view = sketch.uidoc, sketch.view
     points = []
     closing = None
     while True:
-        p = _pick(uidoc, _poly_prompt(view, points))
+        p = _pick(uidoc, _poly_prompt(view, points, prefix))
         if p is None:
             break
         if points and p.DistanceTo(points[-1]) < min_len:

@@ -1,7 +1,8 @@
 # Recipe rooms_at_point (read): rooms (host model and loaded links) that contain a point.
 # Params: x, y, z (host model feet); level (optional exact level name: only rooms on it);
 #         max_level_gap_ft (default 40: skip rooms whose level is further from z); boundary (default true).
-# A room is tested at its own level elevation + 1 ft, at the point's x/y, so a point near the
+# A room is tested at its own level ProjectElevation + 1 ft (Level.Elevation follows the
+# Elevation Base setting and can be far off the geometry in links), at the point's x/y, so a point near the
 # ceiling (a pipe) still finds the room below it.
 # One ROW per room (with its XY extents, height limits and which loop is the outer one); with
 # boundary true, the loops in order as INFO lines of CHUNK points each (host coordinates).
@@ -36,9 +37,9 @@ def _check(d, t, model, pt, lvl_name, gap, boundary, out, only_id=0, segments=Fa
                 continue
             if lvl_name and r.Level.Name != lvl_name:
                 continue
-            if abs(r.Level.Elevation - lp.Z) > gap:
+            if abs(r.Level.ProjectElevation - lp.Z) > gap:
                 continue
-            if not r.IsPointInRoom(XYZ(lp.X, lp.Y, r.Level.Elevation + 1.0)):
+            if not r.IsPointInRoom(XYZ(lp.X, lp.Y, r.Level.ProjectElevation + 1.0)):
                 continue
         except Exception:
             continue

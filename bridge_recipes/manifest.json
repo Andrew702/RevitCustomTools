@@ -265,6 +265,35 @@
           "description": "Search the active model."
         }
       ]
+    },
+    {
+      "id": "link_rooms_list",
+      "title": "Rooms on a level (host and links)",
+      "description": "Every Room in the host model and loaded links whose level is at a host elevation: number, name, area (0 = unplaced or not enclosed), height, phase, location, boundary loop count and IsPointInRoom at its location. Also each model's transform and phases. Use to check whether linked rooms are usable.",
+      "mode": "read",
+      "params": [
+        {
+          "name": "level_z",
+          "type": "number",
+          "required": true,
+          "description": "Host level elevation in feet."
+        },
+        {
+          "name": "tol_ft",
+          "type": "number",
+          "default": 2,
+          "min": 0,
+          "description": "Elevation tolerance in feet."
+        },
+        {
+          "name": "max_rows",
+          "type": "integer",
+          "default": 300,
+          "min": 1,
+          "max": 2000,
+          "description": "Stop after this many rooms."
+        }
+      ]
     }
   ]
 }

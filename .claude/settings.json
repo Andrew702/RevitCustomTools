@@ -9,7 +9,8 @@
       "Bash(python tools/:*)",
       "WebFetch(domain:www.revitapidocs.com)",
       "WebFetch(domain:revitapidocs.com)",
-      "WebFetch(domain:docs.pyrevitlabs.io)"
+      "WebFetch(domain:docs.pyrevitlabs.io)",
+      "mcp__aec-model-bridge__revit_recipe_run"
     ],
     "ask": [
       "Bash(git push:*)"

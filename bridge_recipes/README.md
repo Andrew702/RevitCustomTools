@@ -12,6 +12,7 @@ A recipe is an IronPython 2.7 script with typed params. The bridge enforces `mod
 | `rooms_at_point` | `x,y,z`, `level`, `boundary`, `room_id` | rooms in the host model and links containing a point: extents, height limits, outer loop, ordered boundary loops (8 points per line) |
 | `elements_in_box` | `x0..z1`, `categories`, `include_links` | elements in the host model and links overlapping a box (obstruction checks) |
 | `link_walls_in_box` | `x0..z1` | wall location lines in the host model and links overlapping a box |
+| `link_rooms_list` | `level_z`, `tol_ft` | every room on a level (host and links): area (0 = not enclosed), phase, location, point-in-room test; each model's transform and phases |
 
 All coordinates are host-model feet. Link transforms are applied.
 

@@ -1,0 +1,176 @@
+"""Design data tables (US customary units: ft, gpm, psi, in).
+
+Values follow NFPA 13 (2022 edition) for the density/area method, standard-spray
+sprinkler spacing and the equivalent-length table, NFPA 14 (2019) for standpipes
+and NFPA 20 (2022) for fire pumps. They are DEFAULTS: every value can be
+overridden from the project JSON, and the locally adopted code edition plus AHJ
+amendments govern. A licensed engineer must verify them before submittal.
+"""
+
+FT_PER_M = 3.280839895
+PSI_PER_BAR = 14.503773773
+GPM_PER_LPM = 0.264172052
+PSI_PER_FT_WATER = 0.433
+
+# --------------------------------------------------------------------------
+# Hazard classes: density/area curve end points (NFPA 13 Fig. 19.3.3.1.1 —
+# the most commonly used point of each curve), hose stream allowance and
+# duration (NFPA 13 Table 19.3.3.1.2), and standard-spray upright/pendent
+# protection limits for hydraulically calculated systems in noncombustible
+# unobstructed or obstructed construction (NFPA 13 Tables 10.2.4.2.1(a)-(c)).
+# --------------------------------------------------------------------------
+HAZARDS = {
+    "light": dict(label="Light Hazard", density=0.10, area=1500.0,
+                  max_area_per_head=225.0, max_spacing=15.0,
+                  hose_gpm=100.0, duration_min=30, k=5.6),
+    "oh1": dict(label="Ordinary Hazard Group 1", density=0.15, area=1500.0,
+                max_area_per_head=130.0, max_spacing=15.0,
+                hose_gpm=250.0, duration_min=60, k=5.6),
+    "oh2": dict(label="Ordinary Hazard Group 2", density=0.20, area=1500.0,
+                max_area_per_head=130.0, max_spacing=15.0,
+                hose_gpm=250.0, duration_min=90, k=5.6),
+    "eh1": dict(label="Extra Hazard Group 1", density=0.30, area=2500.0,
+                max_area_per_head=100.0, max_spacing=12.0,
+                hose_gpm=500.0, duration_min=90, k=8.0),
+    "eh2": dict(label="Extra Hazard Group 2", density=0.40, area=2500.0,
+                max_area_per_head=100.0, max_spacing=12.0,
+                hose_gpm=500.0, duration_min=120, k=8.0),
+}
+
+# Combustible obstructed construction reduces light-hazard coverage
+# (NFPA 13 Table 10.2.4.2.1(a)).
+CONSTRUCTION_OVERRIDES = {
+    "combustible_obstructed": {"light": dict(max_area_per_head=168.0)},
+}
+
+MIN_HEAD_PRESSURE_PSI = 7.0      # minimum operating pressure, standard spray
+MIN_SPACING_FT = 6.0             # minimum distance between sprinklers
+MIN_WALL_DISTANCE_FT = 4.0 / 12  # minimum distance from walls
+DESIGN_AREA_LENGTH_FACTOR = 1.2  # long side of design area = 1.2*sqrt(A)
+
+# Occupancy keyword -> hazard (examples from NFPA 13 Annex A.4.3).
+# Matched case-insensitively against room names; first hit wins.
+# "none" means no sprinklers are laid out automatically (handle manually).
+OCCUPANCY_HAZARD = [
+    ("lobby", "light"), ("tank room", "light"),
+    ("shaft", "none"), ("riser", "none"), ("duct", "none"), ("void", "none"),
+    ("lift", "none"), ("elevator", "none"), ("stair", "none"),
+    ("parking", "oh1"), ("garage", "oh1"), ("car park", "oh1"),
+    ("kitchen", "oh1"), ("laundry", "oh1"), ("mechanical", "oh1"),
+    ("plant", "oh1"), ("pump", "oh1"), ("electrical", "oh1"), ("elec", "oh1"),
+    ("generator", "oh1"), ("bakery", "oh1"),
+    ("storage", "oh2"), ("store", "oh2"), ("retail", "oh2"), ("shop", "oh2"),
+    ("mercantile", "oh2"), ("library stack", "oh2"), ("stage", "oh2"),
+    ("workshop", "oh2"), ("archive", "oh2"),
+    ("office", "light"), ("meeting", "light"), ("conference", "light"),
+    ("corridor", "light"), ("lobby", "light"), ("toilet", "light"),
+    ("wc", "light"), ("restroom", "light"), ("pantry", "light"),
+    ("residential", "light"), ("apartment", "light"), ("bedroom", "light"),
+    ("living", "light"), ("hotel", "light"), ("guest", "light"),
+    ("classroom", "light"), ("hospital", "light"), ("ward", "light"),
+    ("restaurant", "light"), ("dining", "light"), ("museum", "light"),
+    ("auditorium", "light"), ("church", "light"),
+]
+
+# --------------------------------------------------------------------------
+# Pipe data: internal diameters (in) and Hazen-Williams C.
+# --------------------------------------------------------------------------
+NOMINAL_SIZES = [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0]
+
+SCH40_ID = {1.0: 1.049, 1.25: 1.380, 1.5: 1.610, 2.0: 2.067, 2.5: 2.469,
+            3.0: 3.068, 4.0: 4.026, 5.0: 5.047, 6.0: 6.065, 8.0: 7.981}
+SCH10_ID = {1.0: 1.097, 1.25: 1.442, 1.5: 1.682, 2.0: 2.157, 2.5: 2.635,
+            3.0: 3.260, 4.0: 4.260, 5.0: 5.295, 6.0: 6.357, 8.0: 8.249}
+CPVC_ID = {1.0: 1.104, 1.25: 1.394, 1.5: 1.598, 2.0: 1.997, 2.5: 2.418,
+           3.0: 2.950}
+COPPER_L_ID = {1.0: 1.025, 1.25: 1.265, 1.5: 1.505, 2.0: 1.985, 2.5: 2.465,
+               3.0: 2.945, 4.0: 3.905}
+
+MATERIALS = {
+    # threaded Sch 40 up to 2", roll-grooved Sch 10 from 2-1/2" (common practice)
+    "steel_mixed": dict(ids={**{s: SCH40_ID[s] for s in SCH40_ID if s <= 2.0},
+                             **{s: SCH10_ID[s] for s in SCH10_ID if s > 2.0}},
+                        c=120.0, label="Black steel (Sch 40 <=2\", Sch 10 >=2-1/2\")"),
+    "steel_sch40": dict(ids=SCH40_ID, c=120.0, label="Black steel Sch 40"),
+    "steel_sch10": dict(ids=SCH10_ID, c=120.0, label="Black steel Sch 10"),
+    "cpvc": dict(ids=CPVC_ID, c=150.0, label="CPVC SDR 13.5 (listed, light hazard only)"),
+    "copper_l": dict(ids=COPPER_L_ID, c=150.0, label="Copper tube type L"),
+}
+
+# Equivalent pipe length in ft, Sch 40 steel, C=120
+# (NFPA 13 Table 28.2.3.1.1 — "Equivalent Schedule 40 Steel Pipe Length Chart").
+_EQ_SIZES = [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0]
+_EQ = {
+    "elbow45":     [1, 1, 2, 2, 3, 3, 4, 5, 7, 9],
+    "elbow90":     [2, 3, 4, 5, 6, 7, 10, 12, 14, 18],
+    "elbow90_long": [2, 2, 2, 3, 4, 5, 6, 8, 9, 13],
+    "tee":         [5, 6, 8, 10, 12, 15, 20, 25, 30, 35],  # flow turned 90 deg
+    "butterfly":   [0, 0, 0, 6, 7, 10, 12, 9, 10, 12],
+    "gate":        [0, 0, 0, 1, 1, 1, 2, 2, 3, 4],
+    "check":       [5, 7, 9, 11, 14, 16, 22, 27, 32, 45],
+}
+EQUIVALENT_LENGTH = {name: dict(zip(_EQ_SIZES, vals)) for name, vals in _EQ.items()}
+
+# C-factor multipliers for equivalent lengths (NFPA 13 Table 28.2.3.1.1 note).
+C_MULTIPLIER = {100: 0.713, 120: 1.0, 130: 1.16, 140: 1.33, 150: 1.51}
+
+# Placeholder installed cost per ft of pipe incl. hangers (currency units).
+# REPLACE with local rates in the project JSON ("costs": {"pipe_per_ft": {...}}).
+DEFAULT_PIPE_COST_PER_FT = {1.0: 14, 1.25: 17, 1.5: 20, 2.0: 25, 2.5: 31,
+                            3.0: 37, 4.0: 48, 5.0: 62, 6.0: 78, 8.0: 110}
+DEFAULT_FITTING_COST_FT_EQUIV = 3.0   # a fitting costs ~3 ft of same-size pipe
+DEFAULT_HEAD_COST = 45.0               # per installed sprinkler (same for all designs)
+
+# NFPA 20 standard fire pump ratings (gpm).
+STANDARD_PUMP_FLOWS = [25, 50, 100, 150, 200, 250, 300, 400, 450, 500, 750,
+                       1000, 1250, 1500, 2000, 2500, 3000, 3500, 4000, 4500, 5000]
+
+# NFPA 14 Class I standpipe defaults (fully sprinklered building).
+STANDPIPE = dict(first_gpm=500.0, additional_gpm=250.0, max_total_gpm=1000.0,
+                 outlet_residual_psi=100.0, outlet_static_prv_psi=175.0,
+                 system_max_psi=350.0)
+
+
+def friction_psi_per_ft(q_gpm, d_in, c):
+    """Hazen-Williams friction loss (NFPA 13 form): p = 4.52 Q^1.85 / (C^1.85 d^4.87)."""
+    return 4.52 * q_gpm ** 1.85 / (c ** 1.85 * d_in ** 4.87)
+
+
+def velocity_fps(q_gpm, d_in):
+    return 0.4085 * q_gpm / d_in ** 2
+
+
+def c_multiplier(c):
+    keys = sorted(C_MULTIPLIER)
+    if c <= keys[0]:
+        return C_MULTIPLIER[keys[0]]
+    if c >= keys[-1]:
+        return C_MULTIPLIER[keys[-1]]
+    for a, b in zip(keys, keys[1:]):
+        if a <= c <= b:
+            t = (c - a) / (b - a)
+            return C_MULTIPLIER[a] + t * (C_MULTIPLIER[b] - C_MULTIPLIER[a])
+    return 1.0
+
+
+def equivalent_length_ft(fitting, nominal, actual_id, c):
+    """Equivalent length adjusted for C-factor and for internal diameter
+    (NFPA 13: multiply by (actual ID / Sch 40 ID)^4.87)."""
+    table = EQUIVALENT_LENGTH[fitting]
+    base = table.get(nominal)
+    if base is None:
+        # nearest tabulated size
+        base = table[min(table, key=lambda s: abs(s - nominal))]
+    id_adj = (actual_id / SCH40_ID.get(nominal, actual_id)) ** 4.87
+    return base * c_multiplier(c) * id_adj
+
+
+def hazard_for_name(name, mapping=None):
+    text = (name or "").lower()
+    for key, hz in (mapping or {}).items():
+        if key.lower() in text:
+            return hz
+    for key, hz in OCCUPANCY_HAZARD:
+        if key in text:
+            return hz
+    return None
