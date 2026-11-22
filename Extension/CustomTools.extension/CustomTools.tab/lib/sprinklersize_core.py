@@ -1,21 +1,28 @@
 # -*- coding: utf-8 -*-
-"""Network walk and size application shared by "Pipe & Size Sprinklers".
+"""Pipe-schedule sizing shared by "Pipe & Size Sprinklers".
 
-- build_network / components: walk a pipe network through its connectors
-  (pipes, fittings, accessories, sprinklers);
-- available_sizes_mm / pick_available / pipe_diameter_mm: pipe sizes;
-- apply_plan: set new diameters, resize the fittings to their pipes and slide
-  reducers that sit against a fitting (one undo step);
-- make_plan: the older NFPA 13 Ordinary Hazard pipe-schedule sizing of a
-  view (kept for reference; Pipe & Size uses sprinklerhydro_core).
+- build_network / components / sprinklers_below: walk a pipe network
+  through its connectors (pipes, fittings, accessories, sprinklers) and
+  count the heads each pipe feeds;
+- size_schedule: NFPA 13 pipe schedule (Light or Ordinary Hazard, steel) by
+  heads fed downstream of the inlet;
+- apply_sizes / apply_plan: set the new diameters, resize the fittings to
+  their pipes and slide reducers a set distance off the fitting they would
+  otherwise touch (one undo step);
+- make_plan: the older Ordinary Hazard sizing of a whole view (kept for
+  reference).
 
 Python 2/3 compatible syntax. No UI here.
 """
 from __future__ import print_function
 
+import time
+
 from pyrevit import DB
 from Autodesk.Revit.DB.Plumbing import Pipe
 
+import fpd_data as data
+import fpd_store
 from mepalign_core import MM, eid_int, physical_connectors
 
 BIC = DB.BuiltInCategory
@@ -31,6 +38,10 @@ SCHEDULE = [(2, 25.0), (3, 32.0), (5, 40.0), (10, 50.0), (20, 65.0),
             (40, 80.0), (65, 90.0), (100, 100.0)]
 MAX_SCHEDULE_COUNT = SCHEDULE[-1][0]
 TOL_MM = 0.5
+
+
+def _nolog(msg, *args):
+    pass
 
 
 def required_size_mm(count):
@@ -236,7 +247,12 @@ class Plan(object):
         self.fit_fixed = 0       # fitting connectors resized to their pipe
         self.fit_bad = []        # (fitting, text) still mismatched
         self.red_moved = 0       # reducers slid off their fitting
+        self.red_placed = 0      # reducers placed after a tee's run
+        self.red_removed = 0     # reducers Revit added that were not needed
+        self.red_centred = 0     # eccentric-placed reducers put back on axis
+        self.red_off = []        # (reducer, ft) still off the pipe's axis
         self.red_skipped = []    # (reducer, text)
+        self.log = _nolog        # log(msg, *format args): debug lines
 
 
 def make_plan(doc, view, only_ids=None, pipes=None):
@@ -294,7 +310,7 @@ def make_plan(doc, view, only_ids=None, pipes=None):
     return plan
 
 
-GAP_MM = 100.0          # clear pipe between a fitting and a slid reducer
+GAP_MM = 150.0          # default clear pipe between a fitting and a slid reducer
 MIN_LEFT_MM = 50.0      # keep at least this much pipe on the far side
 R_TOL = 0.0005          # feet; connector radii closer than this match
 
@@ -315,18 +331,25 @@ def _pipe_end(c):
 
 
 def _fittings_near(plan):
-    """Fittings (not pipes/sprinklers) that touch a pipe that was resized."""
-    changed = set(eid_int(ch.pipe.Id) for ch in plan.changes if ch.ok)
+    """Fittings (not pipes/sprinklers) that touch a pipe that was resized,
+    read from the pipes themselves: the reducers Revit adds while the
+    diameters change are not in the network walked before."""
     out = {}
-    for k, el in plan.elems.items():
-        if _cat(el) != int(BIC.OST_PipeFitting):
+    fit_cat = int(BIC.OST_PipeFitting)
+    for ch in plan.changes:
+        if not ch.ok:
             continue
-        for c in physical_connectors(el):
+        try:
+            conns = physical_connectors(ch.pipe)
+        except Exception:
+            continue
+        for c in conns:
             if not c.IsConnected:
                 continue
             for r in c.AllRefs:
-                if eid_int(r.Owner.Id) in changed:
-                    out[k] = el
+                owner = r.Owner
+                if owner is not None and _cat(owner) == fit_cat:
+                    out[eid_int(owner.Id)] = owner
     return out
 
 
@@ -334,17 +357,23 @@ def resize_fittings(doc, plan):
     """Match every fitting connector to the pipe now joined to it (two
     passes: a connector that refuses first often accepts after the others
     changed)."""
+    log = plan.log
     fits = _fittings_near(plan)
-    for _ in range(2):
-        for el in fits.values():
+    log(u"fittings: {} fitting(s) touch a resized pipe: {}", len(fits),
+        u", ".join(u"{} ({})".format(k, _part_type(el)) for k, el in sorted(fits.items())))
+    for npass in range(2):
+        for k, el in fits.items():
             for c in physical_connectors(el):
                 other = _pipe_end(c) if c.IsConnected else None
                 if other is None or abs(c.Radius - other.Radius) <= R_TOL:
                     continue
                 try:
                     c.Radius = other.Radius
-                except Exception:
-                    pass
+                    log(u"fittings: pass {}: fitting {} connector {} set to {:.0f} mm",
+                        npass + 1, k, c.Id, other.Radius * 2 / MM)
+                except Exception as ex:
+                    log(u"fittings: pass {}: fitting {} connector {} refused {:.0f} mm: {}",
+                        npass + 1, k, c.Id, other.Radius * 2 / MM, ex)
         doc.Regenerate()
     for el in fits.values():
         bad = False
@@ -357,6 +386,7 @@ def resize_fittings(doc, plan):
             else:
                 bad = True
         if bad:
+            log(u"fittings: fitting {} still differs from its pipe(s)", eid_int(el.Id))
             plan.fit_bad.append(
                 (el, u"connector size differs from its pipe - needs a "
                      u"reducer or a manual resize"))
@@ -370,15 +400,17 @@ def _other_side(t, c):
     return None
 
 
-def separate_reducers(doc, plan, fits):
-    """Slide each reducer that sits right against another fitting a short
-    way along its pipe, and join the fitting to it with a new piece of
-    pipe."""
+def separate_reducers(doc, plan, fits, gap_mm=GAP_MM):
+    """Slide each reducer that sits right against another fitting (a tee,
+    an elbow...) gap_mm along its pipe, and join the fitting to it with a
+    new piece of pipe."""
+    log = plan.log
     for k, t in list(fits.items()):
         if _part_type(t) != DB.PartType.Transition:
             continue
         conns = physical_connectors(t)
         if len(conns) != 2:
+            log(u"reducer {}: {} connectors, not 2: left", k, len(conns))
             continue
         # side glued to another fitting (not a pipe)
         glued, far = None, None
@@ -390,11 +422,14 @@ def separate_reducers(doc, plan, fits):
             if refs:
                 glued = (c, refs[0])
         if glued is None:
+            log(u"reducer {}: not against another fitting: left", k)
             continue
         gc, gref = glued
         oc = _other_side(t, gc)
         pipe_ref = _pipe_end(oc) if oc is not None and oc.IsConnected else None
         if pipe_ref is None:
+            log(u"reducer {}: against fitting {}, no pipe on its far side: left", k,
+                eid_int(gref.Owner.Id))
             plan.red_skipped.append((t, u"no pipe on its far side"))
             continue
         pipe = pipe_ref.Owner
@@ -406,35 +441,399 @@ def separate_reducers(doc, plan, fits):
             room = pipe.Location.Curve.Length / MM
         except Exception:
             room = 0.0
-        if room < GAP_MM + MIN_LEFT_MM:
-            plan.red_skipped.append((t, u"only {:.0f} mm of pipe beyond it"
-                                     .format(room)))
+        log(u"reducer {}: against fitting {}; far pipe {} is {:.0f} mm long; slide {:.0f} mm",
+            k, eid_int(gref.Owner.Id), eid_int(pipe.Id), room, gap_mm)
+        if room < gap_mm + MIN_LEFT_MM:
+            log(u"reducer {}: too little pipe beyond it: left", k)
+            plan.red_skipped.append((t, u"only {:.0f} mm of pipe beyond it, "
+                                        u"{:.0f} mm needed".format(
+                                            room, gap_mm + MIN_LEFT_MM)))
             continue
         sub = DB.SubTransaction(doc)
         sub.Start()
         try:
             gc.DisconnectFrom(gref)
             DB.ElementTransformUtils.MoveElement(
-                doc, t.Id, axis.Multiply(GAP_MM * MM))
+                doc, t.Id, axis.Multiply(gap_mm * MM))
             doc.Regenerate()
             if not oc.IsConnected:
                 raise Exception("far pipe came loose")
-            Pipe.Create(doc, pipe.GetTypeId(), pipe.ReferenceLevel.Id,
-                        gref, gc)
+            spool = Pipe.Create(doc, pipe.GetTypeId(), pipe.ReferenceLevel.Id,
+                                gref, gc)
             sub.Commit()
             plan.red_moved += 1
+            log(u"reducer {}: moved; new spool pipe {}", k, eid_int(spool.Id))
         except Exception as ex:
             sub.RollBack()
+            log(u"reducer {}: move FAILED, rolled back: {}", k, ex)
             plan.red_skipped.append((t, u"{}".format(ex)))
 
 
-def apply_plan(doc, plan, collector):
-    """Set the new diameters, resize the fittings, slide the reducers.
-    One undo step."""
+def _run_pair(fit):
+    """The two opposite (run) connectors of a tee, or None (crosses and
+    other fittings are left alone)."""
+    if _part_type(fit) != DB.PartType.Tee:
+        return None
+    cs = [c for c in physical_connectors(fit) if c.ConnectorType == DB.ConnectorType.End]
+    if len(cs) != 3:
+        return None
+    for i in range(len(cs)):
+        for j in range(i + 1, len(cs)):
+            zi = cs[i].CoordinateSystem.BasisZ
+            zj = cs[j].CoordinateSystem.BasisZ
+            if zi.DotProduct(zj) < -0.999:
+                return cs[i], cs[j]
+    return None
+
+
+def _one_reducer(doc, plan, f, gap_mm):
+    """Reducer after tee f (see place_run_reducers), inside an open
+    transaction. Returns a note, None when the tee needs none, or raises."""
+    from mepalign_core import nearest_connector
+    pair = _run_pair(f)
+    if pair is None:
+        return None
+    ca, cb = pair
+    ra = _pipe_end(ca) if ca.IsConnected else None
+    rb = _pipe_end(cb) if cb.IsConnected else None
+    if ra is None or rb is None:
+        return None
+    if eid_int(ra.Owner.Id) not in plan.elems or eid_int(rb.Owner.Id) not in plan.elems:
+        return None
+    if abs(ra.Radius - rb.Radius) <= R_TOL:
+        return None
+    if ra.Radius > rb.Radius:
+        cd, rd, r_up = cb, rb, ra.Radius
+    else:
+        cd, rd, r_up = ca, ra, rb.Radius
+    r_dn = rd.Radius
+    pipe = rd.Owner
+    # along the pipe itself (not the tee's axis), from its end at the tee
+    c = pipe.Location.Curve
+    p0, p1 = c.GetEndPoint(0), c.GetEndPoint(1)
+    near_is_0 = p0.DistanceTo(cd.Origin) < p1.DistanceTo(cd.Origin)
+    far = p1 if near_is_0 else p0
+    near = p0 if near_is_0 else p1
+    d = far.Subtract(near).Normalize()
+    off = gap_mm * MM + 2.0 * r_up              # clear pipe + about half a reducer
+    if c.Length < off + 2.0 * r_up + MIN_LEFT_MM * MM:
+        raise Exception(u"only {:.0f} mm of pipe after it for the reducer".format(
+            c.Length / MM))
+    cd.DisconnectFrom(rd)
+    cd.Radius = r_up
+    doc.Regenerate()
+    # the tee's other ports must still match their pipes (families that
+    # drive every port from one size)
+    for oc in physical_connectors(f):
+        if oc.Id == cd.Id or not oc.IsConnected:
+            continue
+        o = _pipe_end(oc)
+        if o is not None and abs(o.Radius - oc.Radius) > R_TOL:
+            raise Exception(u"the tee family resizes its other ports with the run")
+    origin = cd.Origin                           # re-read: the tee may have grown
+    x = origin.Add(d.Multiply(off))
+    if near_is_0:
+        pipe.Location.Curve = DB.Line.CreateBound(x, far)
+    else:
+        pipe.Location.Curve = DB.Line.CreateBound(far, x)
+    spool = Pipe.Create(doc, pipe.GetTypeId(), pipe.ReferenceLevel.Id, cd, x)
+    par = spool.get_Parameter(DB.BuiltInParameter.RBS_PIPE_DIAMETER_PARAM)
+    if par is not None and not par.IsReadOnly:
+        par.Set(2.0 * r_up)
+    doc.Regenerate()
+    red = doc.Create.NewTransitionFitting(nearest_connector(spool, x),
+                                          nearest_connector(pipe, x))
+    return u"{:.0f} -> {:.0f} mm, reducer {}, spool {}".format(
+        2.0 * r_up / MM, 2.0 * r_dn / MM, eid_int(red.Id) if red is not None else u"-",
+        eid_int(spool.Id))
+
+
+def place_run_reducers(doc, plan, fits, gap_mm, collector_factory):
+    """A tee whose run joins two pipe sizes keeps the larger size through
+    its run; the smaller pipe gets a reducer about gap_mm along it, joined
+    to the tee by a short pipe of the larger size. Only tees whose two run
+    pipes are in the sized network (never the main's). One transaction per
+    tee, so a tee Revit refuses rolls back alone. Call with no transaction
+    open."""
     from mepalign_core import start_transaction
-    group = DB.TransactionGroup(doc, "Size sprinkler pipes (NFPA 13 OH)")
+    log = plan.log
+    for k, f in list(fits.items()):
+        if _run_pair(f) is None:
+            continue
+        collector = collector_factory()
+        t = start_transaction(doc, "Reducer after a tee", collector)
+        try:
+            note = _one_reducer(doc, plan, f, gap_mm)
+            if note is None:
+                t.RollBack()
+                continue
+            status = t.Commit()
+        except Exception as ex:
+            if t.HasStarted() and not t.HasEnded():
+                t.RollBack()
+            plan.red_skipped.append((f, u"reducer after it failed: {}".format(ex)))
+            log(u"reducer after {}: FAILED, rolled back: {}", k, ex)
+            continue
+        if status != DB.TransactionStatus.Committed:
+            why = u"; ".join(collector.errors[:2]) or u"rolled back"
+            plan.red_skipped.append((f, u"reducer after it rolled back: {}".format(why)))
+            log(u"reducer after {}: rolled back: {}", k, why)
+            continue
+        plan.red_placed += 1
+        # the tee is fine now: drop its 'size differs' line
+        plan.fit_bad = [(el, w) for el, w in plan.fit_bad
+                        if el is None or el.Id != f.Id]
+        log(u"reducer after {}: {}", k, note)
+
+
+def has_transitions(pipe_type):
+    """True when the pipe type's routing preferences have a Transition
+    (reducer) rule; True when they can't be read, so nothing is blocked."""
+    try:
+        return pipe_type.RoutingPreferenceManager.GetNumberOfRules(
+            DB.RoutingPreferenceRuleGroupType.Transitions) > 0
+    except Exception:
+        return True
+
+
+def _glued(t):
+    """A transition t between a fitting and a pipe: ((t conn, fitting
+    conn), (t conn, pipe conn)), else None."""
+    conns = physical_connectors(t)
+    if len(conns) != 2:
+        return None
+    fit_side = pipe_side = None
+    fit_cat = int(BIC.OST_PipeFitting)
+    for c in conns:
+        if not c.IsConnected:
+            return None
+        for r in c.AllRefs:
+            o = r.Owner
+            if o is None or o.Id == t.Id:
+                continue
+            if isinstance(o, Pipe):
+                pipe_side = (c, r)
+            elif _cat(o) == fit_cat:
+                fit_side = (c, r)
+    if fit_side is None or pipe_side is None:
+        return None
+    return fit_side, pipe_side
+
+
+def _beyond_radius(fc):
+    """Radius of the pipe joined to fitting connector fc, directly or
+    through one transition; None when there is none."""
+    for r in fc.AllRefs:
+        o = r.Owner
+        if o is None or o.Id == fc.Owner.Id:
+            continue
+        if isinstance(o, Pipe):
+            return r.Radius
+        if _part_type(o) == DB.PartType.Transition:
+            g = _glued(o)
+            if g is not None:
+                return g[1][1].Radius
+    return None
+
+
+def _wanted_radius(f, fc):
+    """The size fitting port fc should have: an elbow and a tee's run carry
+    the larger (upstream) size of their pipes; a tee's branch port takes
+    its pipe's size (reducing outlet). None: unknown, leave it."""
+    pt = _part_type(f)
+    if pt == DB.PartType.Tee:
+        pair = _run_pair(f)
+        if pair is None:
+            return None
+        if fc.Id not in [c.Id for c in pair]:
+            return _beyond_radius(fc)
+        ports = pair
+    elif pt == DB.PartType.Elbow:
+        ports = [c for c in physical_connectors(f) if c.IsConnected]
+    else:
+        return None
+    rs = [_beyond_radius(c) for c in ports]
+    if not rs or None in rs:
+        return None
+    return max(rs)
+
+
+def collapse_transitions(doc, plan, collector_factory, take_run_steps=False):
+    """Revit adds a reducer at a fitting each time one of its pipes changes
+    size. Remove the ones the fitting can do without: the fitting port takes
+    its pipe's size and joins it directly (elbows and tee runs at the
+    larger size, tee branch ports at their own size). The reducers that
+    stay are the real size steps, after the fitting. take_run_steps: also
+    remove the real steps glued to a tee's run (the pipe then joins the tee
+    directly; place_run_reducers puts the reducer back, set off the tee).
+    One transaction per fitting."""
+    from mepalign_core import start_transaction, nearest_connector
+    log = plan.log
+    by_fit = {}
+    for k, t in _fittings_near(plan).items():
+        if _part_type(t) != DB.PartType.Transition:
+            continue
+        g = _glued(t)
+        if g is None:
+            continue
+        (tc, fc), (pc_t, pref) = g
+        f = fc.Owner
+        want = _wanted_radius(f, fc)
+        run_step = False
+        if take_run_steps and _part_type(f) == DB.PartType.Tee:
+            pair = _run_pair(f)
+            run_step = pair is not None and fc.Id in [c.Id for c in pair]
+        if not run_step and (want is None or abs(want - pref.Radius) > R_TOL):
+            continue                                  # a real size step
+        by_fit.setdefault(eid_int(f.Id), (f, []))[1].append(t)
+    for fk, (f, reds) in by_fit.items():
+        collector = collector_factory()
+        tx = start_transaction(doc, "Remove reducers not needed", collector)
+        try:
+            for t in reds:
+                (tc, fc), (pc_t, pref) = _glued(t)
+                pipe = pref.Owner
+                r_p = pref.Radius
+                f_pt = fc.Origin
+                t_end = pref.Origin
+                doc.Delete(t.Id)
+                doc.Regenerate()
+                fcon = nearest_connector(f, f_pt)
+                fcon.Radius = r_p
+                doc.Regenerate()
+                c = pipe.Location.Curve
+                p0, p1 = c.GetEndPoint(0), c.GetEndPoint(1)
+                tgt = fcon.Origin
+                if p0.DistanceTo(t_end) < p1.DistanceTo(t_end):
+                    pipe.Location.Curve = DB.Line.CreateBound(tgt, p1)
+                else:
+                    pipe.Location.Curve = DB.Line.CreateBound(p0, tgt)
+                doc.Regenerate()
+                nearest_connector(pipe, tgt).ConnectTo(fcon)
+            # reducers that stay on this fitting: match their fitting side
+            for c in physical_connectors(f):
+                for r in c.AllRefs:
+                    o = r.Owner
+                    if o is not None and _part_type(o) == DB.PartType.Transition:
+                        if abs(r.Radius - c.Radius) > R_TOL:
+                            try:
+                                r.Radius = c.Radius
+                            except Exception:
+                                pass
+            doc.Regenerate()
+            status = tx.Commit()
+        except Exception as ex:
+            if tx.HasStarted() and not tx.HasEnded():
+                tx.RollBack()
+            log(u"collapse at fitting {}: FAILED, rolled back: {}", fk, ex)
+            continue
+        if status == DB.TransactionStatus.Committed:
+            plan.red_removed += len(reds)
+            log(u"collapse at fitting {}: removed {} reducer(s) it can do without", fk,
+                len(reds))
+        else:
+            log(u"collapse at fitting {}: rolled back: {}", fk,
+                u"; ".join(collector.errors[:2]) or u"-")
+
+
+OFFSET_PARAMS = ("OffsetHeight", "OffsetWidth")   # reducer families that place
+                                                   # the small end by these
+ALIGN_TOL = 0.5 * MM
+
+
+def _off_axis(t):
+    """How far (ft) a reducer's small end sits off its large end's axis."""
+    cs = physical_connectors(t)
+    if len(cs) != 2:
+        return 0.0
+    a, b = cs
+    v = b.Origin.Subtract(a.Origin)
+    z = a.CoordinateSystem.BasisZ
+    return v.Subtract(z.Multiply(v.DotProduct(z))).GetLength()
+
+
+def _reducers_near(doc, plan):
+    """Transitions touching any pipe of the sized network (re-read: pieces
+    and reducers made since the walk included)."""
+    out = {}
+    pipes = [e for e in plan.elems.values() if isinstance(e, Pipe)]
+    pipes += [ch.pipe for ch in plan.changes]
+    for p in pipes:
+        try:
+            if not p.IsValidObject:
+                continue
+            conns = physical_connectors(p)
+        except Exception:
+            continue
+        for c in conns:
+            if not c.IsConnected:
+                continue
+            for r in c.AllRefs:
+                o = r.Owner
+                if o is not None and _part_type(o) == DB.PartType.Transition:
+                    out[eid_int(o.Id)] = o
+    return out
+
+
+def center_reducers(doc, plan, collector_factory):
+    """Keep every reducer concentric: families that place the small end by
+    OffsetHeight / OffsetWidth keep the value from the size they were made
+    at, so after a resize the small pipe (and all after it) shifts by
+    offset - large radius. Set them to the large end's radius, one
+    transaction per reducer; a reducer that stays off its axis is listed."""
+    from mepalign_core import start_transaction
+    log = plan.log
+    for k, t in _reducers_near(doc, plan).items():
+        off = _off_axis(t)
+        if off <= ALIGN_TOL:
+            continue
+        cs = physical_connectors(t)
+        r_big = max(c.Radius for c in cs)
+        pars = [t.LookupParameter(n) for n in OFFSET_PARAMS]
+        pars = [p for p in pars if p is not None and not p.IsReadOnly]
+        if not pars:
+            plan.red_off.append((t, off))
+            log(u"reducer {}: {:.1f} mm off its axis, no offset parameter to fix it", k,
+                off / MM)
+            continue
+        collector = collector_factory()
+        tx = start_transaction(doc, "Centre a reducer", collector)
+        try:
+            for p in pars:
+                p.Set(r_big)
+            doc.Regenerate()
+            after = _off_axis(t)
+            if after > ALIGN_TOL:
+                tx.RollBack()
+                plan.red_off.append((t, off))
+                log(u"reducer {}: still {:.1f} mm off after setting {} = {:.1f} mm: "
+                    u"rolled back", k, after / MM, u"/".join(OFFSET_PARAMS), r_big / MM)
+                continue
+            status = tx.Commit()
+        except Exception as ex:
+            if tx.HasStarted() and not tx.HasEnded():
+                tx.RollBack()
+            plan.red_off.append((t, off))
+            log(u"reducer {}: centring FAILED: {}", k, ex)
+            continue
+        if status == DB.TransactionStatus.Committed:
+            plan.red_centred += 1
+            log(u"reducer {}: was {:.1f} mm off its axis, centred", k, off / MM)
+        else:
+            plan.red_off.append((t, off))
+            log(u"reducer {}: centring rolled back: {}", k,
+                u"; ".join(collector.errors[:2]) or u"-")
+
+
+def apply_plan(doc, plan, collector, gap_mm=GAP_MM):
+    """Set the new diameters, resize the fittings, slide the reducers
+    gap_mm off the fitting they touch (0: leave them). One undo step."""
+    import traceback
+    from mepalign_core import start_transaction
+    log = plan.log
+    group = DB.TransactionGroup(doc, "Size sprinkler pipes (NFPA 13 schedule)")
     group.Start()
-    t = t2 = None
+    t = t2 = t3 = None
     try:
         t = start_transaction(doc, "Set pipe diameters", collector)
         for ch in sorted(plan.changes, key=lambda c: -c.new_mm):
@@ -443,30 +842,62 @@ def apply_plan(doc, plan, collector):
                     DB.BuiltInParameter.RBS_PIPE_DIAMETER_PARAM)
                 if par is None or par.IsReadOnly:
                     ch.ok, ch.note = False, u"diameter is read-only"
+                    log(u"size: pipe {}: diameter is read-only", eid_int(ch.pipe.Id))
                     continue
                 par.Set(ch.new_mm * MM)
                 ch.ok = True
+                log(u"size: pipe {}: {:g} -> {:g} mm ({} heads)", eid_int(ch.pipe.Id),
+                    ch.old_mm, ch.new_mm, ch.count)
             except Exception as ex:
                 ch.ok, ch.note = False, u"{}".format(ex)
+                log(u"size: pipe {}: FAILED {:g} -> {:g} mm: {}", eid_int(ch.pipe.Id),
+                    ch.old_mm, ch.new_mm, ex)
         doc.Regenerate()
-        if t.Commit() != DB.TransactionStatus.Committed:
+        status = t.Commit()
+        log(u"size: diameters transaction {}; Revit errors: {}; warnings: {}", status,
+            u" | ".join(collector.errors) or u"-", u" | ".join(collector.warnings) or u"-")
+        if status != DB.TransactionStatus.Committed:
             for ch in plan.changes:
                 ch.ok = False
                 ch.note = u"rolled back: " + u"; ".join(collector.errors[:2])
             group.RollBack()
             return
 
-        t2 = start_transaction(doc, "Resize fittings and reducers", collector)
+        cf = type(collector)
+        collapse_transitions(doc, plan, cf, take_run_steps=gap_mm > 0)
+        c2 = cf()
+        t2 = start_transaction(doc, "Resize fittings", c2)
         fits = resize_fittings(doc, plan)
-        separate_reducers(doc, plan, fits)
-        if t2.Commit() != DB.TransactionStatus.Committed:
-            plan.fit_bad.append((None, u"fitting/reducer step rolled back: " +
-                                 u"; ".join(collector.errors[:2])))
+        status = t2.Commit()
+        log(u"size: fittings transaction {}; Revit errors: {}; warnings: {}", status,
+            u" | ".join(c2.errors) or u"-", u" | ".join(c2.warnings) or u"-")
+        if status != DB.TransactionStatus.Committed:
+            plan.fit_bad.append((None, u"fitting resize rolled back: " +
+                                 u"; ".join(c2.errors[:2])))
+            plan.fit_fixed = 0
+        if gap_mm > 0:
+            # reducers still glued to an elbow (or other fitting): slide them
+            c3 = cf()
+            t3 = start_transaction(doc, "Set reducers back from fittings", c3)
+            moved = plan.red_moved
+            separate_reducers(doc, plan, _fittings_near(plan), gap_mm)
+            status = t3.Commit()
+            log(u"size: reducer slide transaction {}; Revit errors: {}; warnings: {}",
+                status, u" | ".join(c3.errors) or u"-", u" | ".join(c3.warnings) or u"-")
+            if status != DB.TransactionStatus.Committed:
+                plan.red_moved = moved
+                plan.fit_bad.append((None, u"reducer slide rolled back: " +
+                                     u"; ".join(c3.errors[:2])))
+            place_run_reducers(doc, plan, _fittings_near(plan), gap_mm, cf)
+        else:
+            log(u"reducer distance 0: reducers left on their fittings")
+        center_reducers(doc, plan, cf)
         group.Assimilate()
     except Exception:
+        log(u"size: EXCEPTION\n{}", traceback.format_exc())
         # close an open transaction first, or RollBack() on the group throws
         # and hides the real error
-        for tx in (t2, t):
+        for tx in (t3, t2, t):
             try:
                 if tx is not None and tx.HasStarted() and not tx.HasEnded():
                     tx.RollBack()
@@ -475,3 +906,207 @@ def apply_plan(doc, plan, collector):
         if group.HasStarted() and not group.HasEnded():
             group.RollBack()
         raise
+
+
+# --------------------------------------------------------------------------
+# NFPA 13 pipe schedule (Pipe & Size Sprinklers V2.1)
+# --------------------------------------------------------------------------
+HAZARD_CHOICES = (u"auto", u"light", u"oh1")
+
+
+def nominal_in(size_mm):
+    """Nominal inch of a segment size given in mm: a metric DN (25, 32,
+    40 ...) or an imperial size (25.4, 31.75, 38.1 ...). None when it is
+    not in the table."""
+    for dn, inch in data.INCH_OF_DN.items():
+        if abs(dn - size_mm) < 0.6 or abs(size_mm / 25.4 - inch) < 0.05:
+            return inch
+    return None
+
+
+def pick_size_mm(pipe, inch):
+    """The pipe type's own segment size (mm) for a nominal inch; else the
+    smallest available size >= its DN; None when there is none."""
+    avail = available_sizes_mm(pipe)
+    for mm in avail:
+        if nominal_in(mm) == inch:
+            return mm
+    return pick_available(data.DN_MM[inch], avail)
+
+
+def end_connector_near(pipe, xyz):
+    """The pipe's end connector nearest xyz."""
+    best, bd = None, None
+    for c in physical_connectors(pipe):
+        if c.ConnectorType != DB.ConnectorType.End:
+            continue
+        d = c.Origin.DistanceTo(xyz)
+        if bd is None or d < bd:
+            best, bd = c, d
+    return best
+
+
+def schedule_table_key(hazard):
+    """'light' or 'oh1' (the two NFPA 13 steel schedules); None for Extra
+    Hazard or an unknown key."""
+    if hazard == u"light":
+        return u"light"
+    if hazard in (u"oh1", u"oh2"):
+        return u"oh1"
+    return None
+
+
+def resolve_hazard(choice, heads):
+    """(schedule key or None, note). choice: 'auto' (the hazard most heads
+    carry in their Distribute Sprinklers data), 'light' or 'oh1'."""
+    if choice in (u"light", u"oh1"):
+        return choice, u"set in the dialog"
+    votes = {}
+    total = 0
+    for h in heads:
+        total += 1
+        rec = fpd_store.read(h)
+        hz = rec.get("hz") if isinstance(rec, dict) else None
+        if hz:
+            votes[hz] = votes.get(hz, 0) + 1
+    if not votes:
+        return u"oh1", (u"no Distribute data on the heads: Ordinary Hazard "
+                        u"(the more conservative schedule)")
+    hz = max(sorted(votes), key=lambda k: votes[k])
+    key = schedule_table_key(hz)
+    label = data.HAZARDS.get(hz, {}).get("label", hz)
+    if key is None:
+        return None, (u"the heads are {}: NFPA 13 does not allow the pipe "
+                      u"schedule for new Extra Hazard systems (hydraulic "
+                      u"calculation needed)".format(label))
+    note = u"{}, from the Distribute data of {} of {} head(s)".format(
+        label, votes[hz], total)
+    if len(votes) > 1:
+        note += u" (mixed hazards in the network)"
+    return key, note
+
+
+class SizeResult(object):
+    def __init__(self):
+        self.ok = False
+        self.reason = u""
+        self.changes = []        # Change
+        self.same = 0
+        self.over = []           # (pipe, heads) beyond the schedule
+        self.nosize = []         # (pipe, wanted mm) not in its pipe type
+        self.hazard = None       # schedule key used
+        self.hazard_note = u""
+        self.secs = 0.0
+
+
+class ScheduleNet(object):
+    """What the schedule sizing walked (for apply_sizes and the report)."""
+
+    def __init__(self):
+        self.elems = {}
+        self.networks = 0
+        self.heads = 0
+        self.pipes = 0
+        self.loops = 0
+        self.none = 0            # pipes with no head downstream
+        self.root_auto = False   # feed taken as the largest pipe
+
+
+def size_schedule(doc, seeds, root_pipe=None, keep_ids=None, inlet_xyz=None,
+                  hazard=u"auto", log=None):
+    """NFPA 13 pipe schedule (steel, Light or Ordinary Hazard) by heads fed
+    downstream, nothing else. The flow runs away from root_pipe when it is
+    known (the walk never leaves it through its connector at inlet_xyz, so
+    nothing upstream is counted or resized), else from the largest pipe of
+    each network. keep_ids: ids (int) of pipes that may change; None = all.
+    hazard: 'auto' | 'light' | 'oh1'; log(msg, *format args): debug lines.
+    Returns (ScheduleNet, SizeResult)."""
+    log = log or _nolog
+    t0 = time.time()
+    sn = ScheduleNet()
+    res = SizeResult()
+    stop = None
+    if root_pipe is not None and inlet_xyz is not None:
+        ic = end_connector_near(root_pipe, inlet_xyz)
+        if ic is not None:
+            stop = (eid_int(root_pipe.Id), ic.Id)
+    log(u"schedule: seeds {}, root pipe {}, walk stops at its connector {}",
+        [eid_int(s.Id) for s in seeds],
+        eid_int(root_pipe.Id) if root_pipe is not None else u"-",
+        stop[1] if stop else u"- (no stop: whole network)")
+    elems, adj = build_network(doc, list(seeds), stop)
+    sn.elems = elems
+    heads = [e for e in elems.values() if _cat(e) == CAT_SPRINKLER]
+    sn.heads = len(heads)
+    log(u"schedule: walked {} element(s), {} head(s)", len(elems), sn.heads)
+    if not sn.heads:
+        res.reason = u"no sprinkler in the network"
+        return sn, res
+    key, note = resolve_hazard(hazard, heads)
+    res.hazard, res.hazard_note = key, note
+    log(u"schedule: hazard choice '{}' -> table {} ({})", hazard, key, note)
+    if key is None:
+        res.reason = note
+        return sn, res
+    root_id = eid_int(root_pipe.Id) if root_pipe is not None else None
+    for comp in components(adj):
+        root, count, loops = sprinklers_below(elems, adj, comp, root_id)
+        if root is None:
+            continue
+        sn.networks += 1
+        sn.loops += loops
+        log(u"schedule: network from root {} ({} elements, {} loop(s))", root,
+            len(comp), loops)
+        if root_id is None or root_id not in comp:
+            sn.root_auto = True
+        for k in comp:
+            pipe = elems[k]
+            if not isinstance(pipe, Pipe):
+                continue
+            sn.pipes += 1
+            n = count.get(k, 0)
+            if n <= 0:
+                sn.none += 1
+                log(u"schedule: pipe {}: no head downstream, left", k)
+                continue
+            if keep_ids is not None and k not in keep_ids:
+                res.same += 1
+                log(u"schedule: pipe {}: {} heads, kept (existing)", k, n)
+                continue
+            want = data.schedule_size_mm(key, n)
+            if want is None:
+                res.over.append((pipe, n))
+                log(u"schedule: pipe {}: {} heads, BEYOND the schedule", k, n)
+                continue
+            use = pick_size_mm(pipe, nominal_in(want))
+            if use is None:
+                res.nosize.append((pipe, want))
+                log(u"schedule: pipe {}: {} heads -> {:g} mm, NOT in its pipe type "
+                    u"(sizes {})", k, n, want, available_sizes_mm(pipe))
+                continue
+            old = pipe_diameter_mm(pipe)
+            if abs(old - use) <= TOL_MM:
+                res.same += 1
+                log(u"schedule: pipe {}: {} heads -> {:g} mm, already", k, n, use)
+            else:
+                res.changes.append(Change(pipe, old, use, n))
+                log(u"schedule: pipe {}: {} heads -> {:g} mm (now {:g})", k, n, use, old)
+    if sn.loops:
+        res.reason = (u"the network has {} loop(s) (grid / looped mains): the pipe "
+                      u"schedule needs a tree".format(sn.loops))
+        return sn, res
+    res.ok = True
+    res.secs = time.time() - t0
+    return sn, res
+
+
+def apply_sizes(doc, sn, res, collector, gap_mm=GAP_MM, log=None):
+    """Set the diameters, resize fittings, slide reducers gap_mm off the
+    fittings (one group). Returns the sizing Plan (report data)."""
+    plan = Plan()
+    plan.log = log or _nolog
+    plan.changes = res.changes
+    plan.elems = sn.elems
+    if plan.changes:
+        apply_plan(doc, plan, collector, gap_mm)
+    return plan

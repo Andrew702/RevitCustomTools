@@ -1,29 +1,24 @@
 title: |-
   Pipe & Size
-  Sprinklers V1.1
+  Sprinklers V2.1
 tooltip: >-
-  Connect free sprinkler heads to the main with branch lines, risers, drops
-  and fittings, then size the network: hydraulically (NFPA 13 design areas,
-  least-cost sizes within a pressure budget) or by the pipe schedule.
+  Pipe the free sprinkler heads of one room to a main, then size the room's
+  pipes by the NFPA 13 pipe schedule (Light or Ordinary Hazard, steel).
 
-  Three modes:
-  - Pipe to a main I pick: branch lines across the main you pick.
-  - Route from a riser point: the cross mains are routed from the point you
-  click, around linked lift / shaft rooms, feeding each branch line near its
-  centre; then the branch lines are piped.
-  - Size only: pick the inlet pipe of a network that is already piped.
+  The room is piped on an F: one stem (the room's cross main) carries the
+  branch lines, every new pipe stays inside the room, and one tee joins it to
+  the main. When a branch would carry more than 8 heads on one side, the stem
+  moves between two head columns. A head off the branch lines joins the
+  nearest one on an arm-over.
 
-  1) Open the plan view of the level. Select the heads (or pick them after).
-  2) Set the mode, the piping and the sizing options.
-  3) Pick the main / click the riser point / pick the inlet pipe.
-  4) Read the summary and confirm. The report gives the governing design
-  area, the inlet flow and pressure (L/min, bar), hose allowance, water
-  storage and every size change. One undo step.
+  1) Open the plan view of the level and set the options.
+  2) Click inside the room (or select a filled region outlining it first).
+  3) Pick the main (outside the room or along its edge).
+  4) Read the summary and confirm. One undo step.
 
-  Heads placed by Distribute Sprinklers V1.1 carry their hazard and
-  coverage; other heads use the dialog hazard (conservative). First-pass
+  Reducers that Revit puts against a tee are set back by the distance in the
+  dialog. Size only: pick the inlet pipe of a network already piped. First-pass
   design: to be reviewed and sealed by a licensed fire protection engineer.
 
-  Shift+Click: dry run (everything is modelled, sized and calculated, then
-  rolled back).
+  Shift+Click: dry run (everything is modelled and sized, then rolled back).
 author: Andrew Hany

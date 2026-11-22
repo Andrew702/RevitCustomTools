@@ -1,6 +1,6 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Pipe &amp; Size Sprinklers V1.1"
+        Title="Pipe &amp; Size Sprinklers V2.1"
         Width="600" SizeToContent="Height" MinWidth="520"
         WindowStartupLocation="CenterScreen"
         ShowInTaskbar="False" ResizeMode="NoResize"
@@ -60,11 +60,9 @@
         <Border Style="{StaticResource Card}">
             <StackPanel>
                 <TextBlock Style="{StaticResource SectionTitle}" Text="1. What to do"/>
-                <RadioButton x:Name="MainRadio" GroupName="Mode" Margin="0,0,0,3"
-                             Content="Pipe the heads to a main I pick (branch lines across it), then size"/>
-                <RadioButton x:Name="RiserRadio" GroupName="Mode" Margin="0,0,0,3"
-                             Content="Route the mains from a riser point I click, pipe the heads, then size"
-                             ToolTip="Heads are grouped into branch lines. The cross main runs from the riser point around linked lift / shaft rooms and feeds each line near its centre (fire-sprinkler-design skill routing)."/>
+                <RadioButton x:Name="RoomRadio" GroupName="Mode" Margin="0,0,0,3"
+                             Content="Pipe one room to a main: I click inside the room, then pick the main"
+                             ToolTip="Every free head in the room is piped. All new pipes stay inside the room; one feed pipe joins the main with one tee. A filled region selected before clicking is used as the room outline instead."/>
                 <RadioButton x:Name="SizeRadio" GroupName="Mode"
                              Content="Size only: a network that is already piped (I pick its inlet pipe)"/>
             </StackPanel>
@@ -73,7 +71,7 @@
         <!-- 2. Piping -->
         <Border x:Name="PipingCard" Style="{StaticResource Card}">
             <StackPanel>
-                <TextBlock Style="{StaticResource SectionTitle}" Text="2. Piping"/>
+                <TextBlock Style="{StaticResource SectionTitle}" Text="2. Piping (F shape: one stem, branch lines off it)"/>
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
@@ -82,12 +80,16 @@
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
                     <TextBlock Style="{StaticResource Label}" Text="Pipe type (new pipes)"/>
                     <ComboBox x:Name="TypeBox" Grid.Column="1" Margin="0,0,0,4"
-                              ToolTip="Its routing preferences pick the tees, elbows and reducers. Tap types make taps on the branches."/>
+                              ToolTip="Its routing preferences pick the tees, crosses, elbows and reducers. Tap types make taps."/>
                     <TextBlock Grid.Row="1" Style="{StaticResource Label}" Text="Reference level"/>
                     <ComboBox x:Name="LevelBox" Grid.Row="1" Grid.Column="1" Margin="0,0,0,4"/>
+                    <TextBlock Grid.Row="2" Style="{StaticResource Label}" Text="Branch lines run"/>
+                    <ComboBox x:Name="BranchDirBox" Grid.Row="2" Grid.Column="1" Margin="0,0,0,4"
+                              ToolTip="Auto: every stem position is tried. A one-sided F is kept unless a branch would need more than 8 heads on a side (NFPA 13 pipe schedule); then the stem moves between two head columns. Least pipe wins."/>
                 </Grid>
                 <Grid>
                     <Grid.ColumnDefinitions>
@@ -100,38 +102,27 @@
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
                     <TextBlock Style="{StaticResource Label}" Text="Branch elevation (mm from level)"/>
                     <TextBox x:Name="ElevBox" Grid.Column="1"
-                             ToolTip="Centreline of the branch lines. Equal to the main's: branches tee straight into it. Above or below: a riser joins them."/>
+                             ToolTip="Centreline of the stem and the branch lines. Equal to the main's: the stem tees straight into it. Above or below: a riser joins them at the tee."/>
                     <TextBlock Grid.Column="3" Style="{StaticResource Label}" Text="Drop / branch size (mm)"/>
                     <TextBox x:Name="DropBox" Grid.Column="4"
-                             ToolTip="Size the new branch pipes and drops are drawn at (NFPA minimum 25). Sizing afterwards sets the real sizes."/>
-                    <TextBlock x:Name="MainElevLabel" Grid.Row="1" Style="{StaticResource Label}" Text="Main elevation (mm from level)"/>
-                    <TextBox x:Name="MainElevBox" Grid.Row="1" Grid.Column="1"
-                             ToolTip="Centreline of the routed cross main. Different from the branches: a riser joins each branch to it."/>
-                    <TextBlock x:Name="MainSizeLabel" Grid.Row="1" Grid.Column="3" Style="{StaticResource Label}" Text="Main size (mm)"/>
-                    <TextBox x:Name="MainSizeBox" Grid.Row="1" Grid.Column="4"
-                             ToolTip="Size the routed main is drawn at; sizing afterwards sets the real sizes."/>
-                    <TextBlock Grid.Row="2" Style="{StaticResource Label}" Text="Row tolerance (mm)"/>
-                    <TextBox x:Name="RowTolBox" Grid.Row="2" Grid.Column="1"
+                             ToolTip="Size the new branch pipes and drops are drawn at (NFPA minimum 25). The stem is drawn at its schedule size. Sizing afterwards sets the real sizes."/>
+                    <TextBlock Grid.Row="1" Style="{StaticResource Label}" Text="Row tolerance (mm)"/>
+                    <TextBox x:Name="RowTolBox" Grid.Row="1" Grid.Column="1"
                              ToolTip="Heads within this distance of a branch line share it"/>
-                    <TextBlock Grid.Row="2" Grid.Column="3" Style="{StaticResource Label}" Text="Min straight pipe (mm)"/>
-                    <TextBox x:Name="MinStraightBox" Grid.Row="2" Grid.Column="4"
+                    <TextBlock Grid.Row="1" Grid.Column="3" Style="{StaticResource Label}" Text="Min straight pipe (mm)"/>
+                    <TextBox x:Name="MinStraightBox" Grid.Row="1" Grid.Column="4"
                              ToolTip="Shortest pipe kept between two fittings"/>
-                    <TextBlock x:Name="AxisLabel" Grid.Row="3" Style="{StaticResource Label}" Text="Branch lines run"/>
-                    <ComboBox x:Name="AxisBox" Grid.Row="3" Grid.Column="1" Grid.ColumnSpan="4" Margin="0,0,0,4"
-                              ToolTip="Auto: both directions of the head grid are routed and the one feeding the most heads with the least pipe is kept."/>
                 </Grid>
                 <CheckBox x:Name="SnapCheck" Margin="0,4,0,0"
                           Content="Move heads that are a little off their branch line onto it"
-                          ToolTip="Off by less than the min straight pipe: moved onto the branch. Unticked: listed instead. Further off: an arm-over."/>
+                          ToolTip="Off by less than the min straight pipe: moved onto the branch (listed in the report). Unticked: listed instead. Further off: an arm-over."/>
                 <StackPanel Orientation="Horizontal" Margin="0,6,0,0">
                     <CheckBox x:Name="ExtendCheck" VerticalAlignment="Center"
-                              Content="Extend a main past its open end when a branch needs it, up to (mm)"
-                              ToolTip="A branch in line with (or past) a main's end needs a tee with straight pipe on both sides: the free end is lengthened just enough. Connected ends are never moved."/>
+                              Content="Extend the main past its open end when the room's tee needs it, up to (mm)"
+                              ToolTip="The tee needs straight pipe on both sides: a free end is lengthened just enough. Connected ends are never moved."/>
                     <TextBox x:Name="MaxExtBox" Width="60" Margin="6,0,0,0"/>
                 </StackPanel>
             </StackPanel>
@@ -140,7 +131,7 @@
         <!-- 3. Sizing -->
         <Border Style="{StaticResource Card}">
             <StackPanel>
-                <TextBlock Style="{StaticResource SectionTitle}" Text="3. Sizing (NFPA 13)"/>
+                <TextBlock Style="{StaticResource SectionTitle}" Text="3. Sizing (NFPA 13 pipe schedule)"/>
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="Auto"/>
@@ -149,63 +140,25 @@
                     <Grid.RowDefinitions>
                         <RowDefinition Height="Auto"/>
                         <RowDefinition Height="Auto"/>
+                        <RowDefinition Height="Auto"/>
                     </Grid.RowDefinitions>
                     <TextBlock Style="{StaticResource Label}" Text="Method"/>
                     <ComboBox x:Name="MethodBox" Grid.Column="1" Margin="0,0,0,4"/>
-                    <TextBlock x:Name="HazardLabel" Grid.Row="1" Style="{StaticResource Label}" Text="Hazard (heads without stored data)"/>
+                    <TextBlock x:Name="HazardLabel" Grid.Row="1" Style="{StaticResource Label}" Text="Schedule"/>
                     <ComboBox x:Name="HazardBox" Grid.Row="1" Grid.Column="1" Margin="0,0,0,4"
-                              ToolTip="Heads placed by Distribute Sprinklers V1.1 carry their own hazard and coverage. Other heads use this hazard and its max area per head (conservative)."/>
+                              ToolTip="Auto: the hazard most heads carry from Distribute Sprinklers (Ordinary Hazard when they carry none). Extra Hazard is refused: NFPA 13 does not allow the pipe schedule for new EH systems."/>
+                    <TextBlock x:Name="GapLabel" Grid.Row="2" Style="{StaticResource Label}" Text="Reducer distance from tees / fittings (mm)"/>
+                    <TextBox x:Name="GapBox" Grid.Row="2" Grid.Column="1" Width="80" HorizontalAlignment="Left"
+                             ToolTip="Where the pipe size drops at a tee, the tee keeps the larger size through its run and a reducer sits about this far along the smaller pipe (a short pipe of the larger size between). Needs a Transition in the pipe type's routing preferences. 0 = no reducers: the size changes inside reducing tees."/>
                 </Grid>
-                <Grid x:Name="HydroPanel">
-                    <Grid.ColumnDefinitions>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="80"/>
-                        <ColumnDefinition Width="20"/>
-                        <ColumnDefinition Width="Auto"/>
-                        <ColumnDefinition Width="80"/>
-                    </Grid.ColumnDefinitions>
-                    <Grid.RowDefinitions>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                        <RowDefinition Height="Auto"/>
-                    </Grid.RowDefinitions>
-                    <TextBlock Style="{StaticResource Label}" Text="Pressure budget at inlet (bar)"/>
-                    <TextBox x:Name="BudgetBox" Grid.Column="1"
-                             ToolTip="Highest pressure the inlet may need for any design area (before hose allowance). The optimizer picks the cheapest sizes that stay within it."/>
-                    <TextBlock Grid.Column="3" Style="{StaticResource Label}" Text="Hazen-Williams C"/>
-                    <TextBox x:Name="CBox" Grid.Column="4" ToolTip="120 for black steel (wet), 100 dry, 150 CPVC/copper"/>
-                    <TextBlock Grid.Row="1" Style="{StaticResource Label}" Text="Min head pressure (bar)"/>
-                    <TextBox x:Name="MinHeadBox" Grid.Row="1" Grid.Column="1" ToolTip="NFPA 13 standard spray: 0.5 bar (7 psi)"/>
-                    <TextBlock Grid.Row="1" Grid.Column="3" Style="{StaticResource Label}" Text="Over-discharge limit"/>
-                    <TextBox x:Name="RatioBox" Grid.Row="1" Grid.Column="4"
-                             ToolTip="Area flow / its nominal flow. Stops the optimizer from buying small pipe with over-discharge. 0 = off."/>
-                    <TextBlock Grid.Row="2" Style="{StaticResource Label}" Text="Min branch size (mm)"/>
-                    <TextBox x:Name="MinBranchBox" Grid.Row="2" Grid.Column="1"/>
-                    <TextBlock Grid.Row="2" Grid.Column="3" Style="{StaticResource Label}" Text="Min main size (mm)"/>
-                    <TextBox x:Name="MinMainBox" Grid.Row="2" Grid.Column="4"
-                             ToolTip="A pipe feeding more than one branch line"/>
-                    <TextBlock Grid.Row="3" Style="{StaticResource Label}" Text="Velocity limit (m/s, 0 = off)"/>
-                    <TextBox x:Name="VmaxBox" Grid.Row="3" Grid.Column="1"/>
-                    <TextBlock Grid.Row="3" Grid.Column="3" Style="{StaticResource Label}" Text="Optimizer time (s)"/>
-                    <TextBox x:Name="GaBox" Grid.Row="3" Grid.Column="4"
-                             ToolTip="Time for the genetic search after the greedy and downsizing passes"/>
-                    <TextBlock Grid.Row="4" Style="{StaticResource Label}" Text="Pipe inside diameters"/>
-                    <ComboBox x:Name="MaterialBox" Grid.Row="4" Grid.Column="1" Grid.ColumnSpan="4" Margin="0,0,0,4"/>
-                    <TextBlock Grid.Row="5" Style="{StaticResource Label}" Text="Relative cost per m (DN:cost)"/>
-                    <TextBox x:Name="CostBox" Grid.Row="5" Grid.Column="1" Grid.ColumnSpan="4"
-                             ToolTip="Installed cost per metre by size; only the ratios matter for the least-cost sizes. Replace with local rates."/>
-                </Grid>
-                <TextBlock x:Name="ScheduleHint" Style="{StaticResource Hint}" Margin="0,2,0,4"
-                           Text="NFPA 13 Ordinary Hazard steel schedule, by heads fed: 25 mm 2, 32 mm 3, 40 mm 5, 50 mm 10, 65 mm 20, 80 mm 40, 90 mm 65, 100 mm 100. No velocity, material, cost or inlet pressure. The flow is taken from the riser / the main's connected end, else from the largest pipe."/>
-                <CheckBox x:Name="KeepCheck" Margin="0,4,0,0"
-                          Content="Keep the size of existing pipes (size only the pipes this run makes)"
-                          ToolTip="Ticked: the main you picked and other existing pipes keep their size and are only used in the calculation. Size only mode ignores this."/>
+                <TextBlock x:Name="ScheduleHint" Style="{StaticResource Hint}" Margin="0,2,0,0"
+                           Text="Steel, by heads fed. Light: 25 mm 2, 32 mm 3, 40 mm 5, 50 mm 10, 65 mm 30, 80 mm 60, 90 mm 100. Ordinary: 25 mm 2, 32 mm 3, 40 mm 5, 50 mm 10, 65 mm 20, 80 mm 40, 90 mm 65, 100 mm 100. Only the room's new pipes are resized, never the main. NFPA 13 allows the schedule for new systems up to 465 m2, or larger with 3.4 bar residual at the highest head."/>
             </StackPanel>
         </Border>
 
+        <CheckBox x:Name="DebugCheck" Margin="2,0,2,8"
+                  Content="Debug log: print every step in the output window"
+                  ToolTip="Inputs, the room, the heads, every stem position tried, each pipe and fitting Revit makes (with element ids, Revit's messages and Python tracebacks), sizing per pipe and reducer moves. Untick to keep the report short."/>
         <TextBlock Style="{StaticResource Hint}" Margin="2,0,2,8"
                    Text="First-pass design. To be reviewed and sealed by a licensed fire protection engineer and accepted by the AHJ."/>
         <DockPanel>

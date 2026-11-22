@@ -1,18 +1,18 @@
 # -*- coding: utf-8 -*-
-"""Pipe & Size Sprinklers V1.1: pipe free heads to a main (picked, or
-routed from a riser point), then size the network hydraulically (NFPA 13
-design areas, fire-sprinkler-design skill optimizer) or by the pipe
-schedule. Size-only mode for networks already piped.
+"""Pipe & Size Sprinklers V2.1: pipe the free heads of ONE room to a main
+on an F (one stem, branch lines off it, every new pipe inside the room, one
+tee on the main), then size the room's pipes by the NFPA 13 pipe schedule.
+Size-only mode for networks already piped.
 
 Usage:
-  1. Select the heads in a plan view (or pick them after clicking).
-  2. Set the mode and options.
-  3. Pick the main / click the riser point / pick the inlet pipe.
+  1. Open the plan view of the level; set the options.
+  2. Click inside the room (or select a filled region outlining it first).
+  3. Pick the main.
   4. Confirm the summary.
 
-Shift+Click = dry run (modelled, sized and calculated, then rolled back).
-The logic lives in lib/sprinklerpipe_ui.py, sprinklerpipe_core.py,
-sprinklermain_core.py, sprinklerhydro_core.py and fpd_*.py.
+Shift+Click = dry run (modelled and sized, then rolled back).
+The logic lives in lib/sprinklerpipe_ui.py, sprinklerroom_core.py,
+sprinklerpipe_core.py and sprinklersize_core.py.
 """
 from __future__ import print_function
 

@@ -56,6 +56,7 @@ class HeadInfo(object):
         self.ds = 0.0         # s - s_r
         self.move = 0.0       # snap distance along u (ft), 0 = no move
         self.arm = False      # needs an arm-over
+        self.lt = None        # L-shaped arm-over: t where it leaves the branch
 
 
 class Row(object):
@@ -119,7 +120,7 @@ def _mm(ft):
 
 def plan_rows(a, b, zm, heads, zb, opts, main_dia=0.0, drop_dia=0.0,
               main_tap=False, cross_ok=True, free_a=False, free_b=False,
-              max_ext=0.0, blocked=()):
+              max_ext=0.0, blocked=(), path_ok=None):
     """a, b: main end points (x, y); zm: main centre z; zb: branch z.
     main_dia / drop_dia (ft) size the fittings, so the clearances below are
     straight pipe PLUS fitting body, not centre to centre.
@@ -127,6 +128,9 @@ def plan_rows(a, b, zm, heads, zb, opts, main_dia=0.0, drop_dia=0.0,
     free_a / free_b: the main's start / end connects to nothing, so it may
     be extended by up to max_ext (ft) for a branch at (or past) that end.
     blocked: s of fittings already on the main; new tees keep clear of them.
+    path_ok(s0, t0, s1, t1): when given, a new pipe from (s0, t0) to (s1, t1)
+    must pass it (e.g. stay inside a room); a lone head only joins a branch,
+    or gets its own, along pipes that pass.
     Rows of 2+ heads get a branch line each; every lone head goes to its
     NEAREST line: an arm off one of those branches, or its own short branch
     to the main when the main is nearer.
@@ -243,9 +247,14 @@ def plan_rows(a, b, zm, heads, zb, opts, main_dia=0.0, drop_dia=0.0,
 
     # 2) every lone head goes to its nearest line: its own short branch to
     #    the main, or an arm off a branch line made in step 1
+    def _ok(s0, t0, s1, t1):
+        return path_ok is None or path_ok(s0, t0, s1, t1)
+
     for h in sorted(lone, key=lambda x: abs(x.t)):
         best, cost = None, abs(h.t)          # own branch: |t| of new pipe
         own_s, own_why = _tee_at(h.s)
+        if own_s is not None and not _ok(own_s, 0.0, own_s, h.t):
+            own_s, own_why = None, u"its own branch line would leave the room"
         if own_s is None:
             cost = None
         for r in trunks:
@@ -253,6 +262,10 @@ def plan_rows(a, b, zm, heads, zb, opts, main_dia=0.0, drop_dia=0.0,
             if not side or abs(h.s - r.s) > opts.max_arm:
                 continue                     # other side of the main, or too far
             reach = max(abs(t) for t in side)
+            if not _ok(r.s, h.t, h.s, h.t):
+                continue                     # the arm-over would leave the room
+            if abs(h.t) > reach and not _ok(r.s, math.copysign(reach, h.t), r.s, h.t):
+                continue                     # so would the branch extension
             c = abs(h.s - r.s) + max(0.0, abs(h.t) - reach)
             if cost is None or c < cost:
                 best, cost = r, c
@@ -280,7 +293,7 @@ def plan_rows(a, b, zm, heads, zb, opts, main_dia=0.0, drop_dia=0.0,
             if h not in row.joined:
                 continue
             own_s, _ = _tee_at(h.s)
-            if own_s is None:
+            if own_s is None or not _ok(own_s, 0.0, own_s, h.t):
                 continue
             row.skipped.remove((h, why))
             row.joined.remove(h)
@@ -304,6 +317,7 @@ def _fill_row_impl(row, riser, opts, branch_clear, main_tap, cross_ok):
         h.ds = h.s - row.s
         h.move = 0.0
         h.arm = False
+        h.lt = None
         if abs(h.ds) <= SNAP_EPS:
             if h.ds:
                 h.move = -h.ds      # tiny: always put it exactly on the row
@@ -397,6 +411,7 @@ def _db():
 
 
 RUN_TOL = 2.0 * MM       # a piece this close to the line is on it
+END_EPS = 2.0 * MM       # a row this close to the main's end sits on it
 
 
 class Run(object):
@@ -647,26 +662,43 @@ def _junction(doc, run, p, outlet, tap):
     return doc.Create.NewTeeFitting(c1, c2, outlet)
 
 
-def apply_row(ctx, row, heads_by_id, collector_factory, start_transaction):
+def _xyz_text(p):
+    return u"({:.3f}, {:.3f}, {:.3f}) m".format(p.X * 0.3048, p.Y * 0.3048, p.Z * 0.3048)
+
+
+def apply_row(ctx, row, heads_by_id, collector_factory, start_transaction, log=None):
     """Pipe one row in its own transaction (an error rolls back only this
-    row). Returns True when committed."""
+    row). Returns True when committed. log(msg, *format args): debug lines."""
+    import traceback
+    from mepalign_core import eid_int
     DB = _db()
+    if log is None:
+        def log(msg, *args):
+            pass
     doc = ctx.doc
     zb, zm = ctx.zb, ctx.zm
     saved_run = list(ctx.main_run)
     collector = collector_factory()
     t = start_transaction(doc, u"Connect sprinklers: branch", collector)
     ids = []
+    tag = u"row s={:.0f}".format(_mm(row.s))
+    step = u"start"
+    log(u"{}: {} head(s), centre {}, t {:.0f}..{:.0f} mm, riser {}, main pieces {}",
+        tag, len(row.heads), row.centre, _mm(row.t_start), _mm(row.t_end), ctx.riser,
+        [eid_int(i) for i in ctx.main_run])
     try:
         # 0) snap heads onto the row
+        step = u"snap heads"
         for h in row.heads:
             if h.move:
                 DB.ElementTransformUtils.MoveElement(
                     doc, heads_by_id[h.id].Id,
                     DB.XYZ(ctx.u[0] * h.move, ctx.u[1] * h.move, 0))
+                log(u"{}: head {} moved {:.0f} mm onto the row", tag, h.id, _mm(h.move))
         doc.Regenerate()
 
         # 1) pipes
+        step = u"create branch / drops"
         q0 = ctx.pt(row.s, 0.0, zb)
         p_start = ctx.pt(row.s, row.t_start, zb)
         p_end = ctx.pt(row.s, row.t_end, zb)
@@ -675,72 +707,138 @@ def apply_row(ctx, row, heads_by_id, collector_factory, start_transaction):
         riser = None
         if ctx.riser:
             riser = _new_pipe(ctx, ctx.pt(row.s, 0.0, zm), q0, ids)
-        arms, drops = {}, {}
+        arms, arms2, drops = {}, {}, {}
         for h in row.heads:
-            on_branch = ctx.pt(row.s, h.t, zb)
+            nt = h.lt if h.lt is not None else h.t       # node on the branch
+            on_branch = ctx.pt(row.s, nt, zb)
             top = ctx.pt(row.s + h.ds, h.t, zb) if h.arm else on_branch
-            if h.arm:
+            if h.arm and h.lt is not None:
+                # L-shaped arm-over: along the stem, then across to the head
+                corner = ctx.pt(row.s + h.ds, nt, zb)
+                arms[h.id] = _new_pipe(ctx, on_branch, corner, ids)
+                arms2[h.id] = _new_pipe(ctx, corner, top, ids)
+            elif h.arm:
                 arms[h.id] = _new_pipe(ctx, on_branch, top, ids)
             head_pt = ctx.pt(row.s + h.ds if h.arm else row.s, h.t, h.z)
             drops[h.id] = _new_pipe(ctx, top, head_pt, ids)
+            log(u"{}: head {}: {}drop {} from {} to {}", tag, h.id,
+                u"arm {} + ".format(eid_int(arms[h.id].Id)) if h.arm else u"",
+                eid_int(drops[h.id].Id), _xyz_text(top), _xyz_text(head_pt))
+        log(u"{}: branch {} from {} to {}{}", tag, eid_int(branch.Id), _xyz_text(p_start),
+            _xyz_text(p_end), u", riser {}".format(eid_int(riser.Id)) if riser else u"")
         doc.Regenerate()
 
         # 2) main <-> branch
         p_main = ctx.pt(row.s, 0.0, zm)
-        if riser is not None:
-            _junction(doc, ctx.main_run, p_main, _conn_at(riser, p_main), ctx.main_tap)
+        at_main_end = (riser is None and ctx.free_b
+                       and abs(row.s - ctx.L) < END_EPS)
+        log(u"{}: junction on the main at {}; at the main's end {} (s {:.1f} vs L {:.1f} mm)",
+            tag, _xyz_text(p_main), at_main_end, _mm(row.s), _mm(ctx.L))
+        step = u"junction on the main"
+        if at_main_end:
+            # the row sits on the main's (stem's) free end: elbow on a
+            # one-sided branch (top of the F), tee on a centre-fed one
+            end_piece = _end_piece(doc, ctx.main_run, p_main)
+            # the stem's last piece feeds only this row: draw it at the
+            # branch size, so the elbow / tee joins equal sizes
+            par = end_piece.get_Parameter(DB.BuiltInParameter.RBS_PIPE_DIAMETER_PARAM)
+            if par is not None and not par.IsReadOnly and abs(par.AsDouble() - ctx.dia) > 1e-4:
+                log(u"{}: stem end piece {} resized {:.0f} -> {:.0f} mm", tag,
+                    eid_int(end_piece.Id), _mm(par.AsDouble()), _mm(ctx.dia))
+                par.Set(ctx.dia)
+                doc.Regenerate()
+            stem_end = _conn_at(end_piece, p_main)
+            if row.centre:
+                step = u"tee on the branch at the stem's end"
+                fit = _junction(doc, branch_run, q0, stem_end, ctx.branch_tap)
+            else:
+                step = u"elbow at the stem's end"
+                fit = doc.Create.NewElbowFitting(_conn_at(branch, q0), stem_end)
+        elif riser is not None:
+            step = u"tee / tap on the main for the riser"
+            fit = _junction(doc, ctx.main_run, p_main, _conn_at(riser, p_main), ctx.main_tap)
             top = _conn_at(riser, q0)
             if row.centre:
-                _junction(doc, branch_run, q0, top, ctx.branch_tap)
+                step = u"tee on the branch at the riser top"
+                fit = _junction(doc, branch_run, q0, top, ctx.branch_tap)
             else:
-                doc.Create.NewElbowFitting(_conn_at(branch, q0), top)
+                step = u"elbow at the riser top"
+                fit = doc.Create.NewElbowFitting(_conn_at(branch, q0), top)
         elif row.centre:
             if ctx.main_tap:
                 raise Exception(u"centre-fed branch at the main's elevation can't "
                                 u"use taps: set a branch elevation above or below")
+            step = u"cross on the main"
             m1, m2 = _split(doc, ctx.main_run, p_main)
             b1, b2 = _split(doc, branch_run, q0)
-            doc.Create.NewCrossFitting(m1, m2, b1, b2)
+            fit = doc.Create.NewCrossFitting(m1, m2, b1, b2)
         else:
-            _junction(doc, ctx.main_run, p_main, _conn_at(branch, q0), ctx.main_tap)
+            step = u"tee / tap on the main"
+            fit = _junction(doc, ctx.main_run, p_main, _conn_at(branch, q0), ctx.main_tap)
+        log(u"{}: {} -> fitting {}", tag, step, eid_int(fit.Id) if fit is not None else u"-")
 
         # 3) heads on the branch
         for h in row.heads:
-            node = ctx.pt(row.s, h.t, zb)
+            step = u"fitting for head {}".format(h.id)
+            nt = h.lt if h.lt is not None else h.t
+            node = ctx.pt(row.s, nt, zb)
             outlet_el = arms.get(h.id) or drops[h.id]
             outlet = _conn_at(outlet_el, node)
-            at_end = abs(h.t - row.t_start) < 1e-6 or abs(h.t - row.t_end) < 1e-6
+            at_end = abs(nt - row.t_start) < 1e-6 or abs(nt - row.t_end) < 1e-6
             if at_end:
                 piece = _end_piece(doc, branch_run, node)
-                doc.Create.NewElbowFitting(_conn_at(piece, node), outlet)
+                fit = doc.Create.NewElbowFitting(_conn_at(piece, node), outlet)
+                kind = u"elbow (branch end)"
             else:
-                _junction(doc, branch_run, node, outlet, ctx.branch_tap)
+                fit = _junction(doc, branch_run, node, outlet, ctx.branch_tap)
+                kind = u"tap" if ctx.branch_tap else u"tee"
+            log(u"{}: head {}: {} {}", tag, h.id, kind,
+                eid_int(fit.Id) if fit is not None else u"-")
             if h.arm:
-                corner = ctx.pt(row.s + h.ds, h.t, zb)
-                doc.Create.NewElbowFitting(_conn_at(arms[h.id], corner),
-                                           _conn_at(drops[h.id], corner))
+                step = u"arm-over elbow for head {}".format(h.id)
+                top = ctx.pt(row.s + h.ds, h.t, zb)
+                last = arms[h.id]
+                if h.id in arms2:
+                    corner = ctx.pt(row.s + h.ds, nt, zb)
+                    fit = doc.Create.NewElbowFitting(_conn_at(arms[h.id], corner),
+                                                     _conn_at(arms2[h.id], corner))
+                    log(u"{}: head {}: L arm-over corner elbow {}", tag, h.id, eid_int(fit.Id))
+                    last = arms2[h.id]
+                fit = doc.Create.NewElbowFitting(_conn_at(last, top),
+                                                 _conn_at(drops[h.id], top))
+                log(u"{}: head {}: arm-over elbow {}", tag, h.id, eid_int(fit.Id))
         doc.Regenerate()
 
         # 4) only now join the drops to the heads (joining a head to a pipe
         #    that is not yet in the network gives it a system of its own)
         notes = []
         for h in row.heads:
+            step = u"connect head {}".format(h.id)
             head = heads_by_id[h.id]
             hc = _head_connector(head)
             drop = drops[h.id]
             dc = _conn_at(drop, hc.Origin)
+            gap = dc.Origin.DistanceTo(hc.Origin)
             if abs(dc.Radius - hc.Radius) > 1e-4:
                 try:
                     doc.Create.NewTransitionFitting(dc, hc)
+                    log(u"{}: head {}: joined with a reducer ({:.0f} -> {:.0f} mm, gap "
+                        u"{:.1f} mm)", tag, h.id, _mm(dc.Radius * 2), _mm(hc.Radius * 2),
+                        _mm(gap))
                     continue
-                except Exception:
+                except Exception as ex:
+                    log(u"{}: head {}: reducer failed ({}), joined directly", tag, h.id, ex)
                     notes.append(h)
             dc.ConnectTo(hc)
+            log(u"{}: head {}: joined directly (gap {:.1f} mm)", tag, h.id, _mm(gap))
         if notes:
             row.warnings.append(u"{} head(s) joined without a reducer (none in the "
                                 u"routing preferences)".format(len(notes)))
 
+        step = u"commit"
         status = t.Commit()
+        log(u"{}: transaction {}; Revit errors: {}; warnings: {}", tag, status,
+            u" | ".join(collector.errors) or u"-", u" | ".join(collector.warnings) or u"-")
         if status != DB.TransactionStatus.Committed:
             ctx.main_run[:] = saved_run
             row.error = u"; ".join(collector.errors[:2]) or u"rolled back"
@@ -753,10 +851,11 @@ def apply_row(ctx, row, heads_by_id, collector_factory, start_transaction):
         row.warnings.extend(u"Revit: {}".format(w) for w in collector.warnings[:2])
         return True
     except Exception as ex:
+        log(u"{}: EXCEPTION at step '{}': {}\n{}", tag, step, ex, traceback.format_exc())
         if t.HasStarted() and not t.HasEnded():
             t.RollBack()
         ctx.main_run[:] = saved_run
-        row.error = u"{}".format(ex)
+        row.error = u"{} (at: {})".format(ex, step)
         return False
 
 

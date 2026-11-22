@@ -1,20 +1,20 @@
 # -*- coding: utf-8 -*-
-"""UI flow for "Pipe & Size Sprinklers" (V1.1).
+"""UI flow for "Pipe & Size Sprinklers" (V2.1).
 
 Modes:
-  main   select heads + pick a main: branch lines across it (sprinklerpipe_core)
-  riser  select heads + click the riser point: mains routed by the
-         fire-sprinkler-design skill method (sprinklermain_core), then
-         branch lines onto each main run
-  size   pick the inlet pipe of a piped network: sizing only
-Then the network downstream of the inlet is sized hydraulically or by the
-pipe schedule (sprinklerhydro_core). One TransactionGroup = one undo;
-Shift+Click does everything and rolls it back (dry run with full results).
+  room   click inside ONE room (as in Distribute Sprinklers), pick the main:
+         every free head of the room is piped on an F (one stem, branch
+         lines off it, sprinklerroom_core), all new pipes inside the room,
+         joined to the main by ONE tee; then sized by the pipe schedule
+  size   pick the inlet pipe of a piped network: pipe-schedule sizing only
+One TransactionGroup = one undo; Shift+Click does everything and rolls it
+back (dry run with full results).
 """
 from __future__ import print_function
 
 import json
 import time
+import traceback
 
 from pyrevit import revit, forms, script, DB, EXEC_PARAMS
 from Autodesk.Revit.UI.Selection import ObjectType, ObjectSnapTypes, ISelectionFilter
@@ -23,19 +23,47 @@ from Autodesk.Revit.DB.Plumbing import Pipe, PipeType
 
 import fpd_data
 import sprinklerpipe_core as core
-import sprinklermain_core as mains
-import sprinklerhydro_core as hydro
+import sprinklerroom_core as rc
 import sprinklersize_core as sizing
-from sprinklerpipe_dialog import (PipeDialog, Values, parse_costs,
-                                  MODE_MAIN, MODE_RISER, MODE_SIZE)
+from sprinklerpipe_dialog import PipeDialog, Values, MODE_SIZE, TITLE
 import sprinklerlayout_space as spc
 from sprinklerlayout_space import elem_name
 from mepalign_core import eid_int, FailureCollector, start_transaction, physical_connectors
 
 MM = core.MM
-TITLE = u"Pipe & Size Sprinklers V1.1"
 CONFIG_SECTION = "CustomTools_PipeSizeSprinklers"
 CAT_SPRINKLER = int(DB.BuiltInCategory.OST_Sprinklers)
+
+
+class _Log(object):
+    """Debug lines printed live in the output window (dialog 'Debug log').
+    log(msg, *format args); log.exc(where) prints the current traceback."""
+
+    def __init__(self, on):
+        self.on = on
+        self.t0 = time.time()
+
+    def __call__(self, msg, *args):
+        if not self.on:
+            return
+        try:
+            text = msg.format(*args) if args else msg
+        except Exception as ex:
+            text = u"{} {} (log format error: {})".format(msg, args, ex)
+        # the output window reads markup: keep angle brackets visible
+        text = u"{}".format(text).replace(u"<", u"‹").replace(u">", u"›")
+        for line in text.split(u"\n"):
+            print(u"[dbg {:7.2f}s] {}".format(time.time() - self.t0, line))
+
+    def section(self, title):
+        self(u"===== {} =====", title)
+
+    def exc(self, where):
+        self(u"EXCEPTION in {}:\n{}", where, traceback.format_exc())
+
+
+def _p3(p):
+    return u"({:.3f}, {:.3f}, {:.3f}) m".format(p.X * 0.3048, p.Y * 0.3048, p.Z * 0.3048)
 
 
 class _CatFilter(ISelectionFilter):
@@ -50,10 +78,6 @@ class _CatFilter(ISelectionFilter):
 
     def AllowReference(self, ref, pt):
         return False
-
-
-def _is_head(el):
-    return el.Category is not None and eid_int(el.Category.Id) == CAT_SPRINKLER
 
 
 def _is_pipe(el):
@@ -122,29 +146,6 @@ def _owned_by_other(doc, el):
         return False
 
 
-# --------------------------------------------------------------------------
-# selection
-# --------------------------------------------------------------------------
-def _heads_from_selection(doc, uidoc):
-    heads, pipes = [], []
-    for eid in uidoc.Selection.GetElementIds():
-        el = doc.GetElement(eid)
-        if el is None:
-            continue
-        if _is_head(el):
-            heads.append(el)
-        elif _is_pipe(el):
-            pipes.append(el)
-    return heads, pipes
-
-
-def _pick_heads(doc, uidoc):
-    refs = uidoc.Selection.PickObjects(
-        ObjectType.Element, _CatFilter(_is_head),
-        u"{}: select the free heads, then Finish".format(TITLE))
-    return [doc.GetElement(r.ElementId) for r in refs]
-
-
 def _main_problem(doc, main):
     c = main.Location.Curve
     if not isinstance(c, DB.Line):
@@ -160,40 +161,158 @@ def _main_problem(doc, main):
     return None
 
 
-def _pick_feed_end(uidoc, a, b):
-    """Ask which end of the main the water comes from (both ends free or
-    both connected). Returns 'a' or 'b', None on Esc."""
-    try:
-        p = uidoc.Selection.PickPoint(
-            ObjectSnapTypes.Endpoints | ObjectSnapTypes.Nearest,
-            u"{}: click near the end of the main where the water comes IN".format(TITLE))
-    except OperationCanceledException:
-        return None
-    da = (p.X - a[0]) ** 2 + (p.Y - a[1]) ** 2
-    db = (p.X - b[0]) ** 2 + (p.Y - b[1]) ** 2
-    return u"a" if da <= db else u"b"
+# --------------------------------------------------------------------------
+# the room
+# --------------------------------------------------------------------------
+def _room_key(rr):
+    return (rr.link.id, spc._eid(rr.room.Id))   # same key as space_from_room
 
 
-def _no_pipe_zones(doc, level):
-    """Host XY outlines of linked rooms on the level that pipes must not
-    cross (lifts, shafts). ([polygons], [names])"""
-    links = spc.loaded_links(doc)
+def _pick_space(doc, uidoc, level, links, rooms, failures, log):
+    """The room outline: a filled region selected before the click, else
+    the linked room (or the walls around it) at a clicked point. None on
+    Esc or failure (reason in failures)."""
+    z = level.ProjectElevation
+    sel = [doc.GetElement(i) for i in uidoc.Selection.GetElementIds()]
+    regions = [r for r in sel if isinstance(r, DB.FilledRegion)]
+    log(u"room: {} loaded link(s), {} linked room(s) on this level, {} selected "
+        u"element(s), {} filled region(s)", len(links), len(rooms), len(sel), len(regions))
+    if regions:
+        from sprinklerlayout_ui import _spaces_from_regions
+        log(u"room: using filled region {} as the outline", eid_int(regions[0].Id))
+        spaces = _spaces_from_regions(regions[:1], z, links, failures)
+        return spaces[0] if spaces else None
     if not links:
-        return [], []
-    polys, names = [], []
-    for rr in spc.rooms_on_level(links, level.ProjectElevation):
-        name = spc.room_name(rr.room) or u""
-        low = name.lower()
-        if not any(k in low for k in fpd_data.NO_PIPE_KEYWORDS):
-            continue
+        failures.append((u"room", u"no loaded Revit link: load the architectural model, "
+                                  u"or select a filled region outlining the room first"))
+        return None
+    try:
+        p = uidoc.Selection.PickPoint(getattr(ObjectSnapTypes, "None"),
+                                      u"{}: click inside the room to pipe".format(TITLE))
+    except OperationCanceledException:
+        log(u"room: click cancelled")
+        return None
+    log(u"room: clicked {}", _p3(p))
+    rr = spc.room_at(rooms, p.X, p.Y)
+    sp, why = None, None
+    if rr is not None:
+        log(u"room: linked room '{}' number {} in link '{}' (key {})",
+            spc.room_name(rr.room), rr.room.Number, rr.link.name, _room_key(rr))
         try:
             sp = spc.space_from_room(rr, links)
+            if sp is None:
+                why = u"room {} has no boundary".format(rr.room.Number)
+        except Exception as ex:
+            log.exc(u"space_from_room")
+            why = u"room boundary: {}".format(ex)
+    else:
+        log(u"room: no linked room at the click: tracing the walls")
+    if sp is None and why is None:
+        try:
+            sp, why = spc.space_from_walls(links, p.X, p.Y, z)
+        except Exception as ex:
+            log.exc(u"space_from_walls")
+            sp, why = None, u"tracing walls: {}".format(ex)
+    if sp is None:
+        log(u"room: FAILED: {}", why)
+        failures.append((u"click at ({:.2f}, {:.2f}) m".format(p.X * 0.3048, p.Y * 0.3048),
+                         why))
+    return sp
+
+
+def _log_space(log, sp):
+    x0, y0, x1, y1 = sp.bbox
+    log(u"room: '{}' from {} ({}), key {}, area {:.2f} m2, bbox ({:.3f}, {:.3f})..({:.3f}, "
+        u"{:.3f}) m, angle {:.2f} deg, notes {}", sp.label, sp.source,
+        type(sp).__name__, sp.key, sp.area * 0.09290304, x0 * 0.3048, y0 * 0.3048,
+        x1 * 0.3048, y1 * 0.3048, sp.angle * 57.29578, u"; ".join(sp.notes) or u"-")
+    outer = getattr(sp, "outer", None)
+    if outer:
+        log(u"room: outline ({} points, mm): {}", len(outer),
+            u" ".join(u"{:.0f},{:.0f}".format(x / MM, y / MM) for x, y in outer))
+        for k, h in enumerate(getattr(sp, "holes", []) or []):
+            log(u"room: hole {} ({} points, mm): {}", k + 1, len(h),
+                u" ".join(u"{:.0f},{:.0f}".format(x / MM, y / MM) for x, y in h))
+
+
+def _room_heads(doc, space, level, log):
+    """([(element, HeadInfo)] free heads inside the room, [connected heads])
+    between this level and the next."""
+    from sprinklerlayout_core import next_level_z
+    z = level.ProjectElevation
+    z_top = next_level_z(doc, z)
+    free, connected = [], []
+    els = (DB.FilteredElementCollector(doc)
+           .OfCategory(DB.BuiltInCategory.OST_Sprinklers)
+           .WhereElementIsNotElementType())
+    seen = band = 0
+    for el in els:
+        seen += 1
+        try:
+            hi = core.read_head(el)
         except Exception:
-            sp = None
-        if sp is not None and len(sp.outer) >= 3:
-            polys.append(sp.outer)
-            names.append(name)
-    return polys, names
+            log.exc(u"read_head {}".format(eid_int(el.Id)))
+            hi = None
+        if hi is None:
+            log(u"heads: {} has no connector: ignored", eid_int(el.Id))
+            continue
+        if not (z - 1.0 <= hi.z < z_top):
+            continue
+        band += 1
+        if not space.contains(hi.x, hi.y):
+            continue
+        log(u"heads: {} at ({:.3f}, {:.3f}, {:.3f}) m, connector dir z {:.2f}, dia {:.0f} "
+            u"mm, {}", hi.id, hi.x * 0.3048, hi.y * 0.3048, hi.z * 0.3048, hi.dir_z,
+            hi.radius * 2 / MM, u"CONNECTED (skipped)" if hi.connected else u"free")
+        if hi.connected:
+            connected.append(el)
+        else:
+            free.append((el, hi))
+    log(u"heads: {} sprinkler(s) in the model, {} between {:.3f} and {:.3f} m, {} free and "
+        u"{} connected in the room", seen, band, (z - 1.0) * 0.3048, z_top * 0.3048,
+        len(free), len(connected))
+    return free, connected
+
+
+def _room_model(space, rooms, main_ctx, head_xy, log):
+    """rc.Room: the space, and which linked rooms the feed may cross (the
+    room(s) the main runs through and the one holding the heads)."""
+    cache = {}
+
+    def at(x, y):
+        k = (round(x, 1), round(y, 1))
+        if k not in cache:
+            rr = spc.room_at(rooms, x, y)
+            cache[k] = _room_key(rr) if rr is not None else None
+        return cache[k]
+
+    allowed = set()
+    if space.key is not None:
+        allowed.add(space.key)
+    a, b = main_ctx.a, main_ctx.b
+    n = max(1, int(main_ctx.L / 3.0))            # every ~1 m along the main
+    for i in range(n + 1):
+        k = at(a[0] + (b[0] - a[0]) * i / float(n), a[1] + (b[1] - a[1]) * i / float(n))
+        if k is not None:
+            allowed.add(k)
+    for x, y in head_xy[:3]:
+        k = at(x, y)
+        if k is not None:
+            allowed.add(k)
+
+    log(u"room: the feed may cross room keys {}", sorted(allowed))
+    refused = set()
+
+    def outside_ok(x, y):
+        k = at(x, y)
+        ok = k is None or k in allowed
+        if not ok and k not in refused:
+            refused.add(k)
+            log(u"room: feed path at ({:.3f}, {:.3f}) m is in another room {}: refused",
+                x * 0.3048, y * 0.3048, k)
+        return ok
+
+    return rc.Room(space.contains, space.clearance, outside_ok, space.label)
 
 
 # --------------------------------------------------------------------------
@@ -214,160 +333,115 @@ def _el_link(output, el):
         return u"(rolled back)"
 
 
-def _ext_text(plan):
-    parts = []
-    if plan.ext_a > 0:
-        parts.append(u"{:.0f} mm before its start".format(plan.ext_a / MM))
-    if plan.ext_b > 0:
-        parts.append(u"{:.0f} mm past its end".format(plan.ext_b / MM))
-    if not parts:
-        return u""
-    return u"Main extended {} (open end, cap it later).".format(u" and ".join(parts))
+def _header(output, dry_run, what):
+    output.print_md(u"# {}{}".format(TITLE, u" (dry run: everything rolled back)"
+                                     if dry_run else u""))
+    output.print_md(what)
 
 
-def _rows_summary(plans):
-    rows = [r for p in plans for r in p.ok_rows]
-    heads = sum(p.piped_heads for p in plans)
-    skipped = sum(len(p.all_skipped()) for p in plans)
-    lines = [u"{} head(s) on {} branch line(s).".format(heads, len(rows))]
-    if any(p.riser for p in plans):
-        lines.append(u"Branches rise/drop from the main on risers.")
+def _summary(cand, space, heads_total, hz_note, values):
+    rows = cand.plan.ok_rows
     arms = sum(1 for r in rows for h in r.heads if h.arm)
-    snaps = sum(1 for r in rows for h in r.heads if h.move)
-    if snaps:
-        lines.append(u"{} head(s) moved onto their branch line.".format(snaps))
+    moved = sum(1 for r in rows for h in r.heads if abs(h.move) > MM)
+    skipped = len(cand.plan.all_skipped())
+    lines = [u"Room {}: {} of {} free head(s) on {} branch line(s).".format(
+        space.label, cand.piped, heads_total, len(rows)),
+        u"Layout: {}.".format(rc.KIND_TEXT[cand.kind]),
+        u"One tee on the main; stem {:.1f} m.".format((cand.feed + cand.stem_len) * 0.3048)]
     if arms:
-        lines.append(u"{} arm-over(s).".format(arms))
+        lines.append(u"{} arm-over(s) for heads off the branch lines.".format(arms))
+    if moved:
+        lines.append(u"{} head(s) moved onto their branch line.".format(moved))
+    if cand.ext_a or cand.ext_b:
+        lines.append(u"Main extended {:.0f} mm (open end, cap it later).".format(
+            (cand.ext_a + cand.ext_b) / MM))
+    if cand.over8:
+        lines.append(u"WARNING: {} branch side(s) with more than {} heads.".format(
+            cand.over8, rc.MAX_PER_SIDE))
     if skipped:
         lines.append(u"{} head(s) NOT piped (see the report).".format(skipped))
+    if values.method == u"schedule":
+        lines.append(u"Then size by the pipe schedule ({}).".format(hz_note))
     return lines
 
 
-def _report_rows(output, plans, dry_run):
+def _report_rows(output, plan, dry_run):
     table = []
-    k = 0
-    for p in plans:
-        for r in p.rows:
-            k += 1
-            if r.problem:
-                res = u"not piped: {}".format(r.problem)
-            elif not r.heads:
-                res = u"no heads left"
-            elif r.done:
-                res = u"would pipe (rolled back)" if dry_run else u"piped"
-            else:
-                res = u"FAILED: {}".format(r.error or u"not run")
-            table.append([k, len(r.heads), u"centre" if r.centre else u"end",
-                          sum(1 for h in r.heads if h.arm), res,
-                          u"; ".join(r.warnings) or u"-"])
+    for k, r in enumerate(plan.rows):
+        if r.problem:
+            res = u"not piped: {}".format(r.problem)
+        elif not r.heads:
+            res = u"no heads left"
+        elif r.done:
+            res = u"would pipe (rolled back)" if dry_run else u"piped"
+        else:
+            res = u"FAILED: {}".format(r.error or u"not run")
+        left = sum(1 for h in r.heads if h.t < 0)
+        right = sum(1 for h in r.heads if h.t > 0)
+        table.append([k + 1, len(r.heads), u"{} / {}".format(left, right),
+                      sum(1 for h in r.heads if h.arm), res,
+                      u"; ".join(r.warnings) or u"-"])
     if table:
-        output.print_table(table, columns=[u"Branch", u"Heads", u"Feed", u"Arm-overs",
-                                           u"Result", u"Notes"])
-    for p in plans:
-        ext = _ext_text(p)
-        if ext:
-            output.print_md(u"- {}".format(ext))
-    skipped = [s for p in plans for s in p.all_skipped()]
+        output.print_table(table, columns=[u"Branch", u"Heads", u"Each side",
+                                           u"Arm-overs", u"Result", u"Notes"])
+    skipped = plan.all_skipped()
     if skipped:
         output.print_md(u"### Heads not piped")
         for h, why in skipped:
             output.print_md(u"- {}: {}".format(_link(output, h.id), why))
 
 
-def _bar_psi(psi):
-    return u"{:.2f} bar ({:.1f} psi)".format(fpd_data.bar(psi), psi)
+def _report_layout(output, cand, rp):
+    output.print_md(u"Layout: **{}** ({}).".format(rc.KIND_TEXT[cand.kind], cand.label))
+    moved = [h for r in cand.plan.ok_rows for h in r.heads if abs(h.move) > MM]
+    if moved:
+        output.print_md(u"- {} head(s) moved onto their branch line by up to {:.0f} mm: "
+                        u"re-check their spacing / wall distances: {}".format(
+                            len(moved), max(abs(h.move) for h in moved) / MM,
+                            u", ".join(_link(output, h.id) for h in moved[:20])))
+    for h, length in cand.long_arms:
+        output.print_md(u"- Arm-over to {} is {:.0f} mm: needs a hanger (NFPA 13: an "
+                        u"unsupported arm-over to a head is max 610 mm in steel).".format(
+                            _link(output, h.id), length / MM))
+    if cand.over8:
+        output.print_md(u"- **{} branch side(s) carry more than {} heads**: over the NFPA 13 "
+                        u"pipe-schedule limit.".format(cand.over8, rc.MAX_PER_SIDE))
+    others = [c for c in rp.cands if c is not cand]
+    if others:
+        bits = []
+        for c in others:
+            if c.problem:
+                bits.append(u"{}: {}".format(c.label, c.problem))
+            else:
+                bits.append(u"{}: {} heads, {:.1f} m of pipe".format(
+                    c.label, c.piped, c.length * 0.3048))
+        output.print_md(u"_Other stem positions tried: " + u"; ".join(bits[:12]) + u"._")
 
 
-def _lpm_gpm(gpm):
-    return u"{:.0f} L/min ({:.0f} gpm)".format(fpd_data.lpm(gpm), gpm)
-
-
-def _report_sizing(output, nw, res, applied, dry_run, values):
+def _report_sizing(output, sn, res, applied, dry_run):
     if res is None:
         return
-    if res.method == u"schedule":
-        output.print_md(u"## Sizing: NFPA 13 Ordinary Hazard pipe schedule (steel)")
-        output.print_md(u"25 mm 2, 32 mm 3, 40 mm 5, 50 mm 10, 65 mm 20, 80 mm 40, "
-                        u"90 mm 65, 100 mm 100 heads. No hydraulic calculation, "
-                        u"velocity, material or cost.")
-        if nw is not None:
-            output.print_md(u"Network: {} head(s), {} pipe(s){}{}.".format(
-                nw.heads, nw.pipes,
-                u", {} pipe(s) with no head downstream (left as they are)".format(nw.none)
-                if nw.none else u"",
-                u"; feed taken as the largest pipe" if nw.root_auto else u""))
-            if nw.loops:
-                output.print_md(u"- **{} loop(s)**: a looped / gridded network can't be "
-                                u"sized by the schedule; the result follows one spanning "
-                                u"tree, check it by hand.".format(nw.loops))
-    else:
-        output.print_md(u"## Sizing: hydraulic (NFPA 13 density/area, least cost)")
-    if nw is not None and res.method != u"schedule":
-        net = nw.net
-        output.print_md(
-            u"Network: {} head(s), {} pipe(s), {} branch line(s), {} candidate design "
-            u"area(s){}{}.".format(
-                len(net.head_nodes()), len(nw.node_pipe), len(net.rows), res.areas,
-                u", {} kept at their size".format(res.fixed) if res.fixed else u"",
-                u", {} tap(s): main length past a tap is counted (conservative)".format(nw.taps)
-                if nw.taps else u""))
-        if nw.no_data:
-            output.print_md(u"- {} head(s) without Distribute data: their hazard is "
-                            u"**{}** and their coverage the max area per head "
-                            u"(conservative).".format(nw.no_data, values.hazard))
-        if nw.flex:
-            output.print_md(u"- {} flexible drop(s): counted as straight pipe of their "
-                            u"size and length; use the listed equivalent length for "
-                            u"the final calculation.".format(len(nw.flex)))
-        if nw.no_k:
-            output.print_md(u"- {} head(s) without a K-Factor parameter: the hazard's "
-                            u"default K is used.".format(nw.no_k))
+    output.print_md(u"## Sizing: NFPA 13 pipe schedule (steel)")
+    if res.hazard:
+        table = fpd_data.schedule_for(res.hazard)
+        output.print_md(u"{} schedule ({}): {} heads.".format(
+            u"Light Hazard" if res.hazard == u"light" else u"Ordinary Hazard",
+            res.hazard_note,
+            u", ".join(u"{:g} mm {}".format(mm, n) for n, mm in table)))
+    if sn is not None:
+        output.print_md(u"Network: {} head(s), {} pipe(s){}{}.".format(
+            sn.heads, sn.pipes,
+            u", {} pipe(s) with no head downstream (left as they are)".format(sn.none)
+            if sn.none else u"",
+            u"; feed taken as the largest pipe" if sn.root_auto else u""))
     if not res.ok:
         output.print_md(u"**Not sized: {}**".format(res.reason))
-        for t in res.trace:
-            output.print_md(u"- {}".format(t))
         return
-    g = res.governing
-    if g:
-        hose = res.hose_gpm
-        total = g["q_root"] + hose
-        storage_m3 = fpd_data.lpm(total) * res.duration / 1000.0
-        output.print_md(u"### Governing design area")
-        output.print_md(
-            u"- {} heads, {} ({:.0f} m² at {:.1f} mm/min), anchor head {}".format(
-                g["N"], fpd_data.HAZARDS[g["hazard"]]["label"],
-                g["design_area"] / fpd_data.M2, g["density"] * 40.746,
-                _link(output, g["anchor_id"]) if g.get("anchor_id") is not None else u"-"))
-        output.print_md(u"- At the inlet: **{}** at **{}** (budget {})".format(
-            _lpm_gpm(g["q_root"]), _bar_psi(g["p_root"]), _bar_psi(res.budget)))
-        output.print_md(u"- With hose allowance {}: **{}**; water storage for {} min: "
-                        u"**{:.1f} m³**".format(_lpm_gpm(hose), _lpm_gpm(total),
-                                               res.duration, storage_m3))
-        if res.max_flow and abs(res.max_flow["q_root"] - g["q_root"]) > 1.0:
-            output.print_md(u"- Highest-flow area: {} at {} (tree calc)".format(
-                _lpm_gpm(res.max_flow["q_root"]), _bar_psi(res.max_flow["p_root"])))
-        output.print_md(u"_Optimizer: " + u"; ".join(res.trace) +
-                        u" ({:.1f} s)._".format(res.secs))
-        rows = []
-        for hid, q, p, pmin in res.head_rows[:25]:
-            rows.append([_link(output, hid), u"{:.0f}".format(fpd_data.lpm(q)),
-                         u"{:.2f}".format(fpd_data.bar(p)), u"{:.2f}".format(fpd_data.bar(pmin))])
-        if rows:
-            output.print_md(u"### Flowing heads (governing area)")
-            output.print_table(rows, columns=[u"Head", u"Q L/min", u"P bar", u"Min P bar"])
-        rows = []
-        for pid, dn, q, v in res.pipe_rows[:30]:
-            rows.append([_link(output, pid), u"{:g}".format(dn),
-                         u"{:.0f}".format(fpd_data.lpm(q)), u"{:.2f}".format(v / fpd_data.FPS_PER_MPS)])
-        if rows:
-            output.print_md(u"### Busiest pipes (governing area)")
-            output.print_table(rows, columns=[u"Pipe", u"DN", u"Q L/min", u"v m/s"])
-    # size changes
     by = {}
     for ch in res.changes:
         by.setdefault((ch.old_mm, ch.new_mm), []).append(ch)
-    verb = u"would change" if dry_run or not applied else u"changed"
-    output.print_md(u"### Sizes: {} pipe(s) {}, {} unchanged".format(
+    verb = u"would change" if dry_run or applied is None else u"changed"
+    output.print_md(u"Sizes: {} pipe(s) {}, {} unchanged.".format(
         len(res.changes), verb, res.same))
     for (old, new), items in sorted(by.items()):
         failed = [c for c in items if c.ok is False]
@@ -385,9 +459,25 @@ def _report_sizing(output, nw, res, applied, dry_run, values):
             output.print_md(u"### Fittings to check")
             for el, why in applied.fit_bad[:20]:
                 output.print_md(u"- {}: {}".format(_el_link(output, el) if el else u"-", why))
-        if applied.red_moved or applied.red_skipped:
-            output.print_md(u"- {} reducer(s) slid off a fitting; {} not".format(
-                applied.red_moved, len(applied.red_skipped)))
+        if applied.red_centred:
+            output.print_md(u"- {} reducer(s) put back on the stem's centreline".format(
+                applied.red_centred))
+        for el, off in applied.red_off[:10]:
+            output.print_md(u"- Reducer {} is {:.1f} mm off the pipe's centreline (its "
+                            u"family has no OffsetHeight / OffsetWidth to fix it)".format(
+                                _el_link(output, el), off / MM))
+        if (applied.red_placed or applied.red_moved or applied.red_skipped
+                or applied.red_removed):
+            output.print_md(u"- {} reducer(s) placed after a tee, {} set back from their "
+                            u"fitting, {} not needed and removed; {} not placed".format(
+                                applied.red_placed, applied.red_moved,
+                                applied.red_removed, len(applied.red_skipped)))
+            for el, why in applied.red_skipped[:10]:
+                output.print_md(u"  - {}: {}".format(_el_link(output, el), why))
+    output.print_md(u"_NFPA 13 allows the pipe schedule for new systems up to 465 m² "
+                    u"(5,000 ft²), or larger where the required flow is available at "
+                    u"3.4 bar (50 psi) residual at the highest head; never for new "
+                    u"Extra Hazard systems._")
 
 
 def _open_ends(doc, ids):
@@ -404,113 +494,30 @@ def _open_ends(doc, ids):
 
 
 # --------------------------------------------------------------------------
-# piping
-# --------------------------------------------------------------------------
-def _pipe_rows(ctx, plan, heads_by_id):
-    """Extend the main if needed, then pipe every row of `plan`."""
-    err = core.extend_main(ctx, plan.ext_a, plan.ext_b, FailureCollector, start_transaction)
-    if err:
-        for r in plan.ok_rows:
-            r.error = u"could not extend the main: {}".format(err)
-        return
-    ctx.zb, ctx.riser = plan.zb, plan.riser
-    rows = plan.ok_rows
-    if len(rows) > 5:
-        with forms.ProgressBar(title=u"Piping branch {value} of {max_value}",
-                               cancellable=False) as pb:
-            for i, r in enumerate(rows):
-                core.apply_row(ctx, r, heads_by_id, FailureCollector, start_transaction)
-                pb.update_progress(i + 1, len(rows))
-    else:
-        for r in rows:
-            core.apply_row(ctx, r, heads_by_id, FailureCollector, start_transaction)
-
-
-def _plan_on(ctx, infos, values, level, free_a=None, free_b=None):
-    opts = core.Opts(values.row_tol_mm, values.min_straight_mm, values.snap)
-    zb = level.ProjectElevation + values.elev_mm * MM
-    return core.plan_rows(ctx.a, ctx.b, ctx.zm, infos, zb, opts,
-                          main_dia=ctx.main_dia, drop_dia=ctx.dia,
-                          main_tap=ctx.main_tap, cross_ok=ctx.main_cross,
-                          free_a=ctx.free_a if free_a is None else free_a,
-                          free_b=ctx.free_b if free_b is None else free_b,
-                          max_ext=values.max_ext_mm * MM if values.extend else 0.0,
-                          blocked=ctx.blocked)
-
-
-def _infos(heads):
-    out = []
-    for h in heads:
-        hi = core.read_head(h, elem_name(h))
-        if hi is not None:
-            out.append(hi)
-    return out
-
-
-# --------------------------------------------------------------------------
 # sizing
 # --------------------------------------------------------------------------
-def _hydro_opts(values, new_ids):
-    o = hydro.Options()
-    o.method = values.method
-    o.hazard = fpd_data.hazard_key(values.hazard) or u"oh1"
-    o.budget_bar = values.budget_bar
-    o.c = values.c
-    o.material = values.material
-    o.min_head_bar = values.min_head_bar
-    o.min_branch_mm = values.min_branch_mm
-    o.min_main_mm = values.min_main_mm
-    o.ratio = values.ratio
-    o.vmax_mps = values.vmax_mps
-    o.ga_s = values.ga_s
-    o.costs = parse_costs(values.costs) or dict(fpd_data.DEFAULT_PIPE_COST_PER_FT)
-    # only the picked-main mode has existing pipes downstream of the inlet;
-    # in riser mode every pipe (pieces split off by tees included) is new
-    o.keep_existing = values.keep_existing and values.mode == MODE_MAIN
-    o.new_ids = set(new_ids)
-    return o
-
-
-def _size(doc, inlet_pipe, inlet_xyz, values, new_ids, root_known=True):
-    """(Network, SizeResult) or (None, SizeResult with the reason).
-    Schedule: (ScheduleNet, SizeResult); inlet_pipe is only a seed of the
-    network, and the feed when root_known."""
-    hopts = _hydro_opts(values, new_ids)
-    if values.method == u"schedule":
-        keep = set(int(i) for i in new_ids) if hopts.keep_existing else None
-        return hydro.size_schedule_oh(doc, [inlet_pipe],
-                                      inlet_pipe if root_known else None, keep,
-                                      inlet_xyz if root_known else None)
-    hazards = fpd_data.HAZARDS
-    res = hydro.SizeResult()
-    res.method = values.method
-    try:
-        nw = hydro.read_network(doc, inlet_pipe, inlet_xyz, hopts, hazards)
-    except Exception as ex:
-        res.reason = u"the network could not be read: {}".format(ex)
-        return None, res
-    if nw.loops:
-        res.reason = (u"the network has {} loop(s) (grid / looped mains): a tree "
-                      u"is needed for this calculation".format(nw.loops))
-        return nw, res
-    with forms.ProgressBar(title=u"Hydraulic sizing (about {:g} s)...".format(
-            values.ga_s + 2), indeterminate=True, cancellable=False):
-        return nw, hydro.size_hydraulic(nw, hopts, hazards)
-
-
-def _apply(doc, nw, res):
+def _apply(doc, sn, res, gap_mm, log):
     """Apply the size changes (skipping pipes owned by other users)."""
     keep = []
     for ch in res.changes:
         if _owned_by_other(doc, ch.pipe):
             ch.ok, ch.note = False, u"owned by another user"
+            log(u"size: pipe {} owned by another user: skipped", eid_int(ch.pipe.Id))
         else:
             keep.append(ch)
-    res_changes = res.changes
+    all_changes = res.changes
     res.changes = keep
-    applied = hydro.apply_sizes(doc, nw, res, FailureCollector())
-    res.changes = res_changes
+    log(u"size: applying {} change(s), reducer distance {:g} mm", len(keep), gap_mm)
+    applied = sizing.apply_sizes(doc, sn, res, FailureCollector(), gap_mm, log)
+    res.changes = all_changes
     return applied
+
+
+def _finish_group(tg, dry_run, changed):
+    if dry_run or not changed:
+        tg.RollBack()
+    else:
+        tg.Assimilate()
 
 
 # --------------------------------------------------------------------------
@@ -530,9 +537,6 @@ def run():
     for name, tid in types:
         if values.type_name and name == values.type_name:
             values.type_id = tid
-    sel_heads, sel_pipes = _heads_from_selection(doc, uidoc)
-    if values.type_id is None and sel_pipes:
-        values.type_id = sel_pipes[0].GetTypeId()
     if values.type_id is None:
         values.type_id = _usual_fire_type(doc)
     if view.GenLevel is not None:
@@ -544,47 +548,66 @@ def run():
     values = dlg.result
     _save_values(values)
 
-    if values.mode == MODE_SIZE:
-        _run_size_only(doc, uidoc, output, values, dry_run)
-    elif values.mode == MODE_RISER:
-        _run_riser(doc, uidoc, output, values, dry_run, sel_heads)
-    else:
-        _run_main(doc, uidoc, output, values, dry_run, sel_heads, sel_pipes)
-
-
-def _header(output, values, dry_run, what):
-    output.print_md(u"# {}{}".format(TITLE, u" (dry run: everything rolled back)"
-                                     if dry_run else u""))
-    output.print_md(what)
-
-
-def _finish_group(tg, dry_run, changed):
-    if dry_run or not changed:
-        tg.RollBack()
-    else:
-        tg.Assimilate()
-
-
-def _run_size_only(doc, uidoc, output, values, dry_run):
-    if values.method == u"none":
-        forms.alert(u"Size only with 'Don't size': nothing to do.", title=TITLE)
-        return
-    schedule = values.method == u"schedule"
-    prompt = (u"{}: pick any pipe of the network".format(TITLE) if schedule else
-              u"{}: pick the inlet pipe, near the end the water comes IN".format(TITLE))
+    log = _Log(values.debug)
+    if log.on:
+        output.print_md(u"## Debug log")
+    log(u"run: {}, document '{}', view '{}' (level {}), dry run {}", TITLE, doc.Title,
+        elem_name(view), elem_name(view.GenLevel) if view.GenLevel else u"-", dry_run)
+    log(u"run: options {}", values.to_dict())
+    lv = doc.GetElement(values.level_id) if values.level_id else None
+    log(u"run: reference level '{}' at {:.3f} m; pipe type '{}' ({})",
+        elem_name(lv) if lv else u"-", lv.ProjectElevation * 0.3048 if lv else 0.0,
+        values.type_name, eid_int(values.type_id) if values.type_id else u"-")
     try:
-        ref = uidoc.Selection.PickObject(ObjectType.Element, _CatFilter(_is_pipe), prompt)
+        if values.mode == MODE_SIZE:
+            _run_size_only(doc, uidoc, output, values, dry_run, log)
+        else:
+            _run_room(doc, uidoc, output, values, dry_run, log)
+    except Exception:
+        log.exc(u"run")
+        raise
+    log(u"run: finished")
+
+
+def _no_transition(pipe_type, values):
+    """Alert text when sizing would need reducers the pipe type can't make."""
+    if values.method != u"schedule" or values.reducer_gap_mm <= 0:
+        return None
+    if sizing.has_transitions(pipe_type):
+        return None
+    return (u"The pipe type '{}' has no Transition (reducer) in its routing "
+            u"preferences, so no reducer can be placed after the tees.\n\nAdd a reducer "
+            u"family under Edit Type > Routing Preferences > Transitions, or set the "
+            u"reducer distance to 0 (size changes then stay inside reducing tees)."
+            .format(elem_name(pipe_type)))
+
+
+def _run_size_only(doc, uidoc, output, values, dry_run, log):
+    try:
+        ref = uidoc.Selection.PickObject(
+            ObjectType.Element, _CatFilter(_is_pipe),
+            u"{}: pick the inlet pipe, near the end the water comes IN".format(TITLE))
     except OperationCanceledException:
         return
     pipe = doc.GetElement(ref.ElementId)
+    why = _no_transition(doc.GetElement(pipe.GetTypeId()), values)
+    if why:
+        forms.alert(why, title=TITLE)
+        return
     c = pipe.Location.Curve
     gp = ref.GlobalPoint or c.Evaluate(0.5, True)
     a, b = c.GetEndPoint(0), c.GetEndPoint(1)
     inlet = a if a.DistanceTo(gp) <= b.DistanceTo(gp) else b
+    log.section(u"size only")
+    log(u"size only: pipe {} picked at {}, inlet end {}", eid_int(pipe.Id), _p3(gp), _p3(inlet))
     t0 = time.time()
-    nw, res = _size(doc, pipe, inlet, values, [], root_known=not schedule)
-    _header(output, values, dry_run, u"Size only, network of pipe {}.".format(
-        _el_link(output, pipe)))
+    sn, res = sizing.size_schedule(doc, [pipe], pipe, None, inlet, values.sched_hazard,
+                                   log=log)
+    log(u"size only: ok {}, reason '{}', {} change(s), {} unchanged, {} beyond, {} not in "
+        u"type", res.ok, res.reason, len(res.changes), res.same, len(res.over),
+        len(res.nosize))
+    _header(output, dry_run, u"Size only, network of pipe {} (inlet end nearest the "
+                             u"pick).".format(_el_link(output, pipe)))
     applied = None
     if res.ok and res.changes and not dry_run:
         if forms.alert(u"{} pipe(s) to resize ({} unchanged). Apply?".format(
@@ -592,282 +615,246 @@ def _run_size_only(doc, uidoc, output, values, dry_run):
             tg = DB.TransactionGroup(doc, TITLE)
             tg.Start()
             try:
-                applied = _apply(doc, nw, res)
+                applied = _apply(doc, sn, res, values.reducer_gap_mm, log)
                 _finish_group(tg, False, True)
             except Exception:
                 if tg.HasStarted() and not tg.HasEnded():
                     tg.RollBack()
                 raise
-    _report_sizing(output, nw, res, applied, dry_run, values)
+    _report_sizing(output, sn, res, applied, dry_run)
     output.print_md(u"_{:.1f} s_".format(time.time() - t0))
 
 
-def _run_main(doc, uidoc, output, values, dry_run, heads, pipes):
+def _run_room(doc, uidoc, output, values, dry_run, log):
+    level = doc.GetElement(values.level_id)
+    log.section(u"room")
+    links = spc.loaded_links(doc)
+    rooms = spc.rooms_on_level(links, level.ProjectElevation) if links else []
+    failures = []
+    space = _pick_space(doc, uidoc, level, links, rooms, failures, log)
+    if space is None:
+        for w, y in failures:
+            log(u"room: not used: {}: {}", w, y)
+        if failures:
+            forms.alert(u"\n".join(u"{}: {}".format(w, y) for w, y in failures), title=TITLE)
+        return
+    _log_space(log, space)
+    log.section(u"heads")
+    pairs, connected = _room_heads(doc, space, level, log)
+    if not pairs:
+        forms.alert(u"No free sprinkler in {} ({} already connected).".format(
+            space.label, len(connected)), title=TITLE)
+        return
     try:
-        if not heads:
-            heads = _pick_heads(doc, uidoc)
-        if len(pipes) == 1:
-            main = pipes[0]
-        else:
-            ref = uidoc.Selection.PickObject(
-                ObjectType.Element, _CatFilter(_is_pipe),
-                u"{}: pick the main pipe".format(TITLE))
-            main = doc.GetElement(ref.ElementId)
+        ref = uidoc.Selection.PickObject(
+            ObjectType.Element, _CatFilter(_is_pipe),
+            u"{}: pick the main for {}".format(TITLE, space.label))
     except OperationCanceledException:
+        log(u"main: pick cancelled")
         return
-    if not heads:
-        return
+    main = doc.GetElement(ref.ElementId)
+    log.section(u"main")
+    mc = main.Location.Curve
+    log(u"main: picked pipe {} '{}' from {} to {}, {:.0f} mm dia", eid_int(main.Id),
+        elem_name(main), _p3(mc.GetEndPoint(0)), _p3(mc.GetEndPoint(1)),
+        sizing.pipe_diameter_mm(main))
     problem = _main_problem(doc, main)
     if problem:
+        log(u"main: REFUSED: {}", problem)
         forms.alert(problem, title=TITLE)
         return
-    level = doc.GetElement(values.level_id)
-    ctx = core.Ctx(doc, main, values.type_id, level, values.drop_mm * MM)
-    # where the water comes in: the end that leads on to more pipe (an
-    # open end or an end cap is a dead end)
-    dead_a = ctx.free_a or _capped(ctx.piece_a, ctx.a)
-    dead_b = ctx.free_b or _capped(ctx.piece_b, ctx.b)
-    feed_known = dead_a != dead_b
-    if feed_known:
-        feed = u"b" if dead_a else u"a"
-    elif values.method in (u"none", u"schedule"):
-        feed = u"a"          # schedule: the largest pipe is taken as the feed
-    else:
-        feed = _pick_feed_end(uidoc, ctx.a, ctx.b)
-        if feed is None:
-            return
-    feed_xy = ctx.a if feed == u"a" else ctx.b
-    infos = _infos(heads)
+
+    heads = [el for el, hi in pairs]
+    infos = [hi for el, hi in pairs]
     heads_by_id = dict((eid_int(h.Id), h) for h in heads)
-    plan = _plan_on(ctx, infos, values, level)
-    if plan.error:
-        forms.alert(plan.error, title=TITLE)
+    hz_key, hz_note = sizing.resolve_hazard(values.sched_hazard, heads)
+    log(u"hazard: choice '{}' -> schedule {} ({})", values.sched_hazard, hz_key, hz_note)
+    if hz_key is None and values.method == u"schedule":
+        forms.alert(u"Not piped: {}.\n\nSet the sizing method to 'Don't size' to pipe "
+                    u"the room without sizing.".format(hz_note), title=TITLE)
         return
-    if not plan.ok_rows:
-        _header(output, values, dry_run, u"Nothing to pipe.")
-        _report_rows(output, [plan], dry_run)
-        return
-    if not dry_run:
-        lines = _rows_summary([plan])
-        ext = _ext_text(plan)
-        if ext:
-            lines.append(ext)
-        if values.method != u"none":
-            lines.append(u"Then size the network ({}).".format(values.method))
-        if not forms.alert(u"\n".join(lines) + u"\n\nPipe them?", title=TITLE,
-                           yes=True, no=True):
-            return
-
-    t0 = time.time()
-    nw = res = applied = None
-    tg = DB.TransactionGroup(doc, TITLE)
-    tg.Start()
-    try:
-        _pipe_rows(ctx, plan, heads_by_id)
-        done = any(r.done for r in plan.ok_rows)
-        new_ids = [eid for r in plan.rows for eid in r.new_ids]
-        if done and values.method != u"none":
-            run = core.walk_run(doc, doc.GetElement(ctx.main_run[0]))
-            ends = [(run.a, run.piece_a), (run.b, run.piece_b)]
-            ends.sort(key=lambda e: (e[0][0] - feed_xy[0]) ** 2 + (e[0][1] - feed_xy[1]) ** 2)
-            (ex, ey), inlet_pipe = ends[0]
-            inlet = DB.XYZ(ex, ey, run.z)
-            nw, res = _size(doc, inlet_pipe, inlet, values, [eid_int(i) for i in new_ids],
-                            root_known=feed_known or values.method != u"schedule")
-            if res.ok and res.changes:
-                applied = _apply(doc, nw, res)
-        _finish_group(tg, dry_run, done)
-    except Exception:
-        if tg.HasStarted() and not tg.HasEnded():
-            tg.RollBack()
-        raise
-    _header(output, values, dry_run, u"Main {} ({}), branches at {:g} mm from {}.".format(
-        _el_link(output, main), ctx.system_name or u"no system", values.elev_mm,
-        elem_name(level)))
-    _report_rows(output, [plan], dry_run)
-    if not dry_run:
-        _report_open(output, doc, new_ids)
-    _report_sizing(output, nw, res, applied, dry_run, values)
-    output.print_md(u"_{:.1f} s_".format(time.time() - t0))
-
-
-def _capped(piece, end_xy):
-    """True when the main's end at end_xy is closed by a cap fitting."""
-    try:
-        c = core.nearest_connector_xy(piece, end_xy)
-        if c is None or not c.IsConnected:
-            return False
-        owners = [r.Owner for r in c.AllRefs
-                  if r.Owner is not None and r.Owner.Id != piece.Id
-                  and r.ConnectorType != DB.ConnectorType.Logical]
-        return bool(owners) and all(
-            getattr(getattr(o, "MEPModel", None), "PartType", None) == DB.PartType.Cap
-            for o in owners)
-    except Exception:
-        return False
-
-
-def _report_open(output, doc, new_ids):
-    opened = _open_ends(doc, new_ids)
-    if opened:
-        output.print_md(u"### Open pipe ends on new pipes: {} (connect or cap)".format(len(opened)))
-        for el in opened[:30]:
-            output.print_md(u"- {}".format(_el_link(output, el)))
-    elif new_ids:
-        output.print_md(u"Self-check: no open end on the new pipes.")
-
-
-def _run_riser(doc, uidoc, output, values, dry_run, heads):
-    try:
-        if not heads:
-            heads = _pick_heads(doc, uidoc)
-        if not heads:
-            return
-        p = uidoc.Selection.PickPoint(
-            ObjectSnapTypes.Endpoints | ObjectSnapTypes.Intersections |
-            ObjectSnapTypes.Centers | ObjectSnapTypes.Nearest,
-            u"{}: click the riser / floor control assembly point".format(TITLE))
-    except OperationCanceledException:
-        return
-    riser_xy = (p.X, p.Y)
-    level = doc.GetElement(values.level_id)
-    zm = level.ProjectElevation + values.main_elev_mm * MM
-    infos = []
-    skipped = []
-    for hi in _infos(heads):
-        if hi.connected:
-            skipped.append((hi, u"already connected"))
-        else:
-            infos.append(hi)
-    by_id = dict((hi.id, hi) for hi in infos)
-    polys, zone_names = _no_pipe_zones(doc, level)
-    clear = (values.min_straight_mm + values.main_mm / 2.0 + values.drop_mm + 50.0) * MM
-    mplan = mains.plan_mains(infos, riser_xy, values.axis, values.row_tol_mm * MM,
-                             clear, polys)
-    if mplan.error:
-        forms.alert(u"Could not route the mains: {}".format(mplan.error), title=TITLE)
-        return
-    for hid, why in mplan.unreached:
-        if hid in by_id:
-            skipped.append((by_id[hid], why))
+    stem_mm = fpd_data.schedule_size_mm(hz_key or u"oh1", len(infos)) or 100.0
+    stem_mm = max(stem_mm, values.drop_mm)
+    drop_dia = values.drop_mm * MM
     pipe_type = doc.GetElement(values.type_id)
-    sys_id, sys_name = mains.fire_system_type(doc)
-    if sys_id is None:
-        forms.alert(u"No piping system type in the model.", title=TITLE)
+    why = _no_transition(pipe_type, values)
+    if why:
+        forms.alert(why, title=TITLE)
         return
+
+    ctx = core.Ctx(doc, main, values.type_id, level, drop_dia)
+    # never draw the stem bigger than the main (the tee's branch would beat
+    # its run); sizing sets the real size afterwards
+    main_small = stem_mm * MM > ctx.main_dia + 0.5 * MM
+    stem_dia = min(stem_mm * MM, ctx.main_dia)
+    log(u"main: straight run {} -> {} ({:.0f} mm), pieces {}, z {:.3f} m, dia {:.0f} mm, "
+        u"free ends start {} / end {}, fittings on it at s {} mm, taps {}, crosses {}, "
+        u"system '{}'", rc.xy_text(ctx.a), rc.xy_text(ctx.b), ctx.L / MM,
+        [eid_int(i) for i in ctx.main_run], ctx.zm * 0.3048, ctx.main_dia / MM,
+        ctx.free_a, ctx.free_b, [int(round(b / MM)) for b in ctx.blocked],
+        ctx.main_tap, ctx.main_cross, ctx.system_name)
+    log(u"stem: schedule size {:g} mm for {} head(s); drawn at {:.0f} mm{}", stem_mm,
+        len(infos), stem_dia / MM, u" (capped at the main's size)" if main_small else u"")
+    zb = level.ProjectElevation + values.elev_mm * MM
+    dz = zb - ctx.zm
+    riser_min = values.min_straight_mm * MM + ctx.main_dia / 2.0 + stem_dia
+    log(u"elevations: branches {:.3f} m, main {:.3f} m, difference {:.0f} mm (a riser "
+        u"needs {:.0f} mm or more; 0 = tee straight in)", zb * 0.3048, ctx.zm * 0.3048,
+        dz / MM, riser_min / MM)
+    if abs(dz) <= core.LEVEL_EPS:
+        zb = ctx.zm
+    elif abs(dz) < riser_min:
+        log(u"elevations: REFUSED: the difference is too small for a riser")
+        forms.alert(u"The branch elevation is {:.0f} mm from the main's centre: use the "
+                    u"main's elevation, or at least {:.0f} mm above or below it (riser "
+                    u"+ fittings).".format(abs(dz) / MM, riser_min / MM), title=TITLE)
+        return
+
+    ro = rc.RoomOpts(core.Opts(values.row_tol_mm, values.min_straight_mm, values.snap),
+                     stem_dia, drop_dia,
+                     cross_ok=core._has_rules(pipe_type, "Crosses"),
+                     tap=core._is_tap(pipe_type),
+                     max_ext=values.max_ext_mm * MM if values.extend else 0.0,
+                     branch_dir=values.branch_dir)
+    room = _room_model(space, rooms, ctx, [(h.x, h.y) for h in infos], log)
+    log.section(u"plan")
+    with forms.ProgressBar(title=u"Planning the room's piping...", indeterminate=True,
+                           cancellable=False):
+        rp = rc.plan_room(infos, rc.MainInfo.from_ctx(ctx), zb, room, ro, log)
+    if rp.error:
+        log(u"plan: NOT piped: {}", rp.error)
+        _header(output, dry_run, u"Room {}: **not piped: {}**".format(space.label, rp.error))
+        for t in rp.tried_text():
+            output.print_md(u"- {}".format(t))
+        forms.alert(u"{}: {}.\n\nSee the report for every stem position tried.".format(
+            space.label, rp.error), title=TITLE)
+        return
+    cand = rp.best
     if not dry_run:
-        fed = sum(len(r["heads"]) for r in mplan.runs)
-        lines = [u"Mains: {} straight run(s), {:.1f} m, {} junction(s), at {:g} mm "
-                 u"from the level ({}).".format(len(mplan.runs), mplan.main_length * 0.3048,
-                                               len(mplan.joints), values.main_elev_mm, sys_name),
-                 u"{} head(s) to pipe on branch lines at {:g} mm.".format(fed, values.elev_mm)]
-        if zone_names:
-            lines.append(u"Kept out of: {}.".format(u", ".join(sorted(set(zone_names)))[:200]))
-        if skipped:
-            lines.append(u"{} head(s) can't be reached (see the report).".format(len(skipped)))
-        if values.method != u"none":
-            lines.append(u"Then size the network ({}).".format(values.method))
-        if not forms.alert(u"\n".join(lines) + u"\n\nRoute and pipe them?", title=TITLE,
+        lines = _summary(cand, space, len(infos), hz_note, values)
+        if main_small:
+            lines.append(u"WARNING: the room needs a {:g} mm feed, the main is {:.0f} mm."
+                         .format(stem_mm, ctx.main_dia / MM))
+        log(u"confirm: {}", u" / ".join(lines))
+        if not forms.alert(u"\n".join(lines) + u"\n\nPipe the room?", title=TITLE,
                            yes=True, no=True):
+            log(u"confirm: answered No")
             return
 
+    log.section(u"build")
     t0 = time.time()
-    heads_by_id = dict((eid_int(h.Id), h) for h in heads)
-    plans = []
-    nw = res = applied = None
+    plan = cand.plan
+    sn = res = applied = None
     new_ids = []
-    main_error = None
+    opened = []
+    error = None
     tg = DB.TransactionGroup(doc, TITLE)
     tg.Start()
     try:
-        collector = FailureCollector()
-        t = start_transaction(doc, u"Pipe & Size: mains", collector)
-        try:
-            run_ids = mains.build_mains(doc, mplan, values.type_id, sys_id, level, zm,
-                                        values.main_mm * MM,
-                                        core._has_rules(pipe_type, "Crosses"))
-            if t.Commit() != DB.TransactionStatus.Committed:
-                main_error = u"; ".join(collector.errors[:2]) or u"rolled back"
-        except Exception as ex:
-            if t.HasStarted() and not t.HasEnded():
-                t.RollBack()
-            main_error = u"{}".format(ex)
-        if main_error is None:
-            for ids in run_ids:
-                new_ids.extend(ids)
-            riser_pt = DB.XYZ(riser_xy[0], riser_xy[1], zm)
-            for ri, r in enumerate(mplan.runs):
-                if not r["heads"]:
-                    continue
-                first = doc.GetElement(run_ids[ri][0])
-                ctx = core.Ctx(doc, first, values.type_id, level, values.drop_mm * MM)
-                hs = [by_id[h] for h in r["heads"] if h in by_id]
-                # only leaf ends may be extended; never the riser end
-                fa = ctx.free_a and _dist2(ctx.a, riser_xy) > (5 * MM) ** 2
-                fb = ctx.free_b and _dist2(ctx.b, riser_xy) > (5 * MM) ** 2
-                plan = _plan_on(ctx, hs, values, level, fa, fb)
-                if plan.error:
-                    for h in hs:
-                        skipped.append((h, plan.error))
-                    continue
-                plans.append(plan)
-                _pipe_rows(ctx, plan, heads_by_id)
-            new_ids.extend(eid for p_ in plans for r in p_.rows for eid in r.new_ids)
-            done = any(r.done for p_ in plans for r in p_.ok_rows)
-            if done and values.method != u"none":
-                # the root run may have been split by branch tees since:
-                # walk it again and take the piece at the riser end
-                root_ri = _root_run(mplan)
-                run = core.walk_run(doc, doc.GetElement(run_ids[root_ri][0]))
-                ends = [(run.a, run.piece_a), (run.b, run.piece_b)]
-                ends.sort(key=lambda e: _dist2(e[0], riser_xy))
-                inlet_pipe = ends[0][1]
-                all_main = set(eid_int(i) for ids in run_ids for i in ids)
-                all_main.update(eid_int(p.Id) for p in run.pieces)
-                new_int = set(eid_int(i) for i in new_ids) | all_main
-                nw, res = _size(doc, inlet_pipe, riser_pt, values, list(new_int))
+        err = None
+        if cand.ext_a or cand.ext_b:
+            log(u"build: extending the main {:.0f} mm at its start, {:.0f} mm at its end",
+                cand.ext_a / MM, cand.ext_b / MM)
+            err = core.extend_main(ctx, cand.ext_a, cand.ext_b, FailureCollector,
+                                   start_transaction)
+            log(u"build: main extension {}", err or u"done")
+            if err:
+                error = u"could not extend the main: {}".format(err)
+        bt = None
+        if error is None:
+            bt, err = rc.build_stem(doc, ctx, cand, values.type_id, level, zb, stem_dia,
+                                    FailureCollector, start_transaction, log)
+            if err:
+                error = u"could not model the tee / stem: {}".format(err)
+        if error is None:
+            # the run, system and tap data from the model; the frame from the
+            # plan (the fitting at the main trims the stem's start, so the
+            # model's start point sits a take-off away from the planned one)
+            sctx = core.Ctx(doc, bt.stem, values.type_id, level, drop_dia)
+            sd = cand.stem_dir
+            log(u"build: stem read back from {} to {}, dir ({:.4f}, {:.4f}); planned from "
+                u"{} dir ({:.4f}, {:.4f}); start offset {:.0f} mm", rc.xy_text(sctx.a),
+                rc.xy_text(sctx.b), sctx.u[0], sctx.u[1], rc.xy_text(cand.stem_a), sd[0],
+                sd[1], ((sctx.a[0] - cand.stem_a[0]) ** 2 +
+                        (sctx.a[1] - cand.stem_a[1]) ** 2) ** 0.5 / MM)
+            if sctx.u[0] * sd[0] + sctx.u[1] * sd[1] < 0.999:
+                error = u"the stem was read back reversed (please report this room)"
+            else:
+                sctx.a, sctx.b = cand.stem_a, cand.stem_end()
+                sctx.u, sctx.n, sctx.L = core.frame(sctx.a, sctx.b)
+                sctx.free_a, sctx.free_b = False, True
+        if error is None:
+            sctx.zb, sctx.riser = zb, False
+            rows = plan.ok_rows
+            with forms.ProgressBar(title=u"Piping branch {value} of {max_value}",
+                                   cancellable=False) as pb:
+                for i, r in enumerate(rows):
+                    log.section(u"branch {} of {}".format(i + 1, len(rows)))
+                    core.apply_row(sctx, r, heads_by_id, FailureCollector, start_transaction,
+                                   log)
+                    log(u"branch {}: done {}, error {}, new ids {}, warnings {}", i + 1,
+                        r.done, r.error or u"-", [eid_int(x) for x in r.new_ids],
+                        u"; ".join(r.warnings) or u"-")
+                    pb.update_progress(i + 1, len(rows))
+            new_ids = list(bt.new_ids) + [eid for r in rows for eid in r.new_ids]
+            new_ids += [i for i in sctx.main_run if not any(i.Equals(j) for j in new_ids)]
+            done = any(r.done for r in rows)
+            # before a dry run rolls them back: open ends (e.g. the stem past a
+            # last branch that failed)
+            opened = [(eid_int(el.Id), elem_name(el)) for el in _open_ends(doc, new_ids)]
+            log(u"build: {} of {} branch line(s) piped; {} new element(s); open ends {}",
+                sum(1 for r in rows if r.done), len(rows), len(new_ids),
+                [h for h, n in opened] or u"none")
+            if done and values.method == u"schedule":
+                log.section(u"sizing")
+                root = rc.root_pipe(doc, bt, ctx.u)
+                log(u"size: root pipe {} (touches the main's tee), inlet {}",
+                    eid_int(root.Id), _p3(bt.p_main))
+                sn, res = sizing.size_schedule(doc, [root], root, None, bt.p_main,
+                                               values.sched_hazard, log=log)
+                log(u"size: ok {}, reason '{}', {} change(s), {} unchanged", res.ok,
+                    res.reason, len(res.changes), res.same)
                 if res.ok and res.changes:
-                    applied = _apply(doc, nw, res)
-            _finish_group(tg, dry_run, True)
+                    applied = _apply(doc, sn, res, values.reducer_gap_mm, log)
+                    log(u"size: fittings fixed {}, still bad {}, reducers placed {}, "
+                        u"moved {}, not placed {}", applied.fit_fixed, len(applied.fit_bad),
+                        applied.red_placed, applied.red_moved, len(applied.red_skipped))
+            _finish_group(tg, dry_run, done)
+            log(u"build: group {}", u"rolled back (dry run)" if dry_run else
+                (u"kept (one undo)" if done else u"rolled back (nothing piped)"))
         else:
+            log(u"build: STOPPED: {}; group rolled back", error)
             tg.RollBack()
     except Exception:
+        log.exc(u"build")
         if tg.HasStarted() and not tg.HasEnded():
             tg.RollBack()
         raise
-    _header(output, values, dry_run,
-            u"Mains routed from the riser point at {:g} mm, branches at {:g} mm from "
-            u"{} ({}).".format(values.main_elev_mm, values.elev_mm, elem_name(level), sys_name))
-    if main_error:
-        output.print_md(u"**The mains could not be modelled: {}. Nothing was changed.**"
-                        .format(main_error))
+
+    _header(output, dry_run, u"Room **{}** ({} free head(s), {} already connected) to "
+                             u"main {} ({}); stem and branches at {:g} mm from {}.".format(
+                                 space.label, len(infos), len(connected),
+                                 _el_link(output, main), ctx.system_name or u"no system",
+                                 values.elev_mm, elem_name(level)))
+    if error:
+        output.print_md(u"**Nothing was changed: {}.**".format(error))
         return
-    output.print_md(u"Mains: {} run(s), {:.1f} m. The run at the riser point is left "
-                    u"open: connect it to the riser / floor control assembly.".format(
-                        len(mplan.runs), mplan.main_length * 0.3048))
-    if polys:
-        output.print_md(u"Kept out of: {}.".format(u", ".join(sorted(set(zone_names)))))
-    _report_rows(output, plans, dry_run)
-    if skipped:
-        output.print_md(u"### Heads not reached")
-        for h, why in skipped:
-            output.print_md(u"- {}: {}".format(_link(output, h.id), why))
-    if not dry_run:
-        _report_open(output, doc, new_ids)
-    _report_sizing(output, nw, res, applied, dry_run, values)
-    output.print_md(u"_{:.1f} s_".format(time.time() - t0))
-
-
-def _dist2(a, b):
-    return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
-
-
-def _root_run(mplan):
-    """Index of the main run that starts or ends at the riser point."""
-    best, bd = 0, None
-    for ri, r in enumerate(mplan.runs):
-        for end in (r["a"], r["b"]):
-            d = _dist2(end, mplan.root_xy)
-            if bd is None or d < bd:
-                best, bd = ri, d
-    return best
+    _report_layout(output, cand, rp)
+    _report_rows(output, plan, dry_run)
+    if not any(r.done for r in plan.ok_rows):
+        output.print_md(u"**No branch line could be modelled: nothing was changed.**")
+    else:
+        if opened:
+            output.print_md(u"### Open pipe ends on new pipes: {} (connect or cap)".format(
+                len(opened)))
+            for hid, name in opened[:30]:
+                output.print_md(u"- {} {}".format(name, _link(output, hid)))
+        else:
+            output.print_md(u"Self-check: no open end on the new pipes.")
+        output.print_md(u"The main was not resized: it now feeds {} more head(s), "
+                        u"check its size.".format(sum(len(r.heads) for r in plan.ok_rows
+                                                     if r.done)))
+    _report_sizing(output, sn, res, applied, dry_run)
+    output.print_md(u"_First-pass design: to be reviewed and sealed by a licensed fire "
+                    u"protection engineer and accepted by the AHJ. {:.1f} s_".format(
+                        time.time() - t0))
