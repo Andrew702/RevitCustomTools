@@ -1,0 +1,8 @@
+title:
+  en_us: "Fire Pipe\nSizer"
+tooltip:
+  en_us: >-
+    حساب وتعديل أقطار مواسير الحريق تلقائياً حسب عدد الرشاشات (NFPA 13 Ordinary Hazard - بدون مقاس 3.5 بوصة).
+    يكبر الـ Tee للقطر الكبير، يمد الماسورة الكبيرة لبعد الـ Tee ثم يضع الـ Reducer، ويمنع انقلاب اتجاه الفرعات في المواسير > 50 مم.
+author: "MEP Fire Tools - Revit 2025"
+min_revit_version: 2021

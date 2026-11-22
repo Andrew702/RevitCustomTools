@@ -1,6 +1,6 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Distribute Sprinklers V1.1"
+        Title="Distribute Sprinklers V1.2"
         Width="560" SizeToContent="Height" MinWidth="480"
         WindowStartupLocation="CenterScreen"
         ShowInTaskbar="False" ResizeMode="NoResize"
@@ -133,23 +133,14 @@
                 <TextBlock Style="{StaticResource SectionTitle}" Text="3. Spaces"/>
                 <StackPanel Margin="0,0,0,6">
                     <RadioButton x:Name="ClickRadio" Margin="0,0,0,3" GroupName="Pick"
-                                 Content="Click inside each space (linked room; if none, the walls around the click)"/>
-                    <RadioButton x:Name="BoxRadio" Margin="0,0,0,3" GroupName="Pick"
-                                 Content="Drag a box over linked rooms"/>
-                    <RadioButton x:Name="TraceRadio" Margin="0,0,0,3" GroupName="Pick"
-                                 Content="Trace each space: click its corners (snaps to walls), Esc to close"/>
-                    <RadioButton x:Name="WallsRadio" Margin="0,0,0,3" GroupName="Pick"
-                                 Content="Pick the walls around each space, then click inside it"/>
-                    <RadioButton x:Name="SketchRadio" Margin="0,0,0,3" GroupName="Pick"
-                                 Content="Sketch the outline in Revit (Filled Region sketch: Finish, then click this tool again)"
-                                 ToolTip="Opens Revit's sketch with all Draw tools (lines, arcs, pick walls). Click Finish, then run Distribute Sprinklers again: the outlines you sketched become the spaces (inner loops = holes) and are deleted once heads are placed."/>
-                    <RadioButton x:Name="LinesRadio" GroupName="Pick"
-                                 Content="Pick lines I drew: closed loops of detail / model lines (a loop inside a loop is a hole)"
-                                 ToolTip="Draw the outline first with Revit's Detail Line or Model Line tool (lines, arcs, pick walls...). Select the lines before clicking the button, or pick them after. Each closed loop is one space."/>
+                                 Content="Click inside each room (linked room; if none, the walls around the click)"/>
+                    <RadioButton x:Name="SketchRadio" GroupName="Pick"
+                                 Content="Sketch a region (Revit Filled Region sketch): sprinklers are placed when you click Finish"
+                                 ToolTip="Opens Revit's sketch with all Draw tools (lines, arcs, pick walls). Draw the outline (a loop inside it is a hole; several regions are fine) and click Finish: the heads are laid out at once and the sketched outline is deleted when they are placed. Filled regions selected before clicking the tool are used directly."/>
                 </StackPanel>
                 <CheckBox x:Name="SkipExistingCheck" Content="Skip spaces that already have sprinklers"/>
                 <TextBlock Style="{StaticResource Hint}" Margin="0,6,0,0"
-                           Text="Trace, Pick walls and Pick lines ignore rooms. Linked columns inside a space are always avoided. Every space is checked against NFPA 13 and reported OK or CHECK."/>
+                           Text="A sketched region ignores rooms. Linked columns inside a space are always avoided. Every space is checked against NFPA 13 and reported OK or CHECK."/>
             </StackPanel>
         </Border>
 

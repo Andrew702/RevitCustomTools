@@ -1,19 +1,27 @@
 # -*- coding: utf-8 -*-
-"""Layout and placement for "Distribute Sprinklers" (V1.1).
+"""Layout and placement for "Distribute Sprinklers" (V1.2).
 
 The layout follows the fire-sprinkler-design skill (scripts/fpdesign/
 layout.py), adapted to spaces that answer contains()/clearance() (linked
 rooms with column holes, or spaces traced from walls):
 
-* right-angled spaces are cut into rectangles. Each rectangle gets the
-  exact minimum head count (column/row counts enumerated; ties go to fewer
-  rows = fewer branch lines). Its rows are placed by dynamic programming so
-  they line up with the rows of the rectangles already laid in the same
-  space. Both grid directions are tried.
+* right-angled spaces are cut into rectangles. The outline is squared up
+  first: edges within 100 mm / 1.5 deg of an axis go onto it and jogs
+  up to 600 mm are flattened (sketches and room boundaries are
+  rarely exact). Each rectangle gets the exact minimum head count
+  (column/row counts enumerated; ties go to fewer rows = fewer branch
+  lines). Its rows are placed by dynamic programming so they line up with
+  the rows of the rectangles already laid in the same space. Both grid
+  directions are tried.
 * any space also gets a grid search over pitch and offset, then greedy
-  repair of uncovered pockets (set cover).
-* the candidate with no uncovered spot, fewest violations, fewest heads and
-  fewest rows wins.
+  repair of uncovered pockets (set cover), with extra heads kept on the
+  existing rows / columns when that costs little coverage (both repairs
+  are tried for rectangles).
+* heads that break the spacing rules are moved, else split in two, while
+  that lowers the breaches around them and opens no gap (_fix_violations).
+* the candidate with the fewest breaches (uncovered spots count as
+  breaches), the least excess over the limits, fewest heads, fewest heads
+  off the pattern and fewest rows wins.
 * every head is checked (NFPA 13 Ch. 10, standard spray): S (along the
   rows) and L (across) = the larger of the distance to the next head on
   each side or twice the wall distance; S, L <= max spacing; S x L <= max
@@ -27,6 +35,7 @@ Dialog values are mm / m2; everything here is in feet.
 from __future__ import division, print_function
 
 import math
+import time
 
 from pyrevit import DB
 
@@ -50,12 +59,8 @@ KINDS = [PENDENT, UPRIGHT]
 
 # how spaces are picked
 PICK_CLICK = u"click"      # click inside: linked room, else walls around it
-PICK_BOX = u"box"          # box over linked rooms
-PICK_TRACE = u"trace"      # user clicks the corners
-PICK_WALLS = u"walls"      # user picks the walls, then clicks inside
-PICK_LINES = u"lines"      # user picks lines they drew as closed loops
-PICK_SKETCH = u"sketch"    # Revit's filled-region sketch, then click again
-PICK_MODES = [PICK_CLICK, PICK_BOX, PICK_TRACE, PICK_WALLS, PICK_LINES, PICK_SKETCH]
+PICK_SKETCH = u"sketch"    # Revit's filled-region sketch; runs on Finish
+PICK_MODES = [PICK_CLICK, PICK_SKETCH]
 
 
 def _hazard_rows():
@@ -185,6 +190,7 @@ class Layout(object):
         self.placed = []         # FamilyInstances after apply
         self.failed = None
         self.method = u""
+        self.candidates = []     # [(method, angle deg, heads, breaches, chosen)]
 
     @property
     def area_per_head(self):
@@ -257,13 +263,19 @@ def _samples(space, c, s, ext):
     return out
 
 
-def _covers(space, head_uv, head_xy, smp, half):
+def _covers(space, head_uv, head_xy, smp, half, memo=None):
     if abs(smp[0] - head_uv[0]) > half or abs(smp[1] - head_uv[1]) > half:
         return False
     # line of sight: the middle of the way must be inside (L-shape corners)
     mx = (smp[2] + head_xy[0]) / 2.0
     my = (smp[3] + head_xy[1]) / 2.0
-    return space.contains(mx, my)
+    if memo is None:
+        return space.contains(mx, my)
+    key = (round(mx, 3), round(my, 3))
+    r = memo.get(key)
+    if r is None:
+        r = memo[key] = space.contains(mx, my)
+    return r
 
 
 def _uncovered(space, heads_uv, heads_xy, samples, half):
@@ -293,9 +305,23 @@ def _uncovered(space, heads_uv, heads_xy, samples, half):
     return out
 
 
-def _fill(space, heads_uv, heads_xy, samples, half, wmin, smin):
+FILL_SNAP = 600 * MM      # an extra head may shift this much onto a row / column
+FILL_ALIGNED = 0.7        # ... if it still covers this share of the best spot
+
+
+def _line_near(lines, x):
+    """The value in `lines` nearest x, if within FILL_SNAP."""
+    best = None
+    for w in lines:
+        if abs(w - x) <= FILL_SNAP and (best is None or abs(w - x) < abs(best - x)):
+            best = w
+    return best
+
+
+def _fill(space, heads_uv, heads_xy, samples, half, wmin, smin, c, s, aligned=True):
     """Greedy set cover: extra heads for samples no head covers (notches,
-    L-shapes), each where it covers the most uncovered spots."""
+    L-shapes), each where it covers the most uncovered spots, but on an
+    existing row or column when that covers nearly as many (aligned)."""
     unc = _uncovered(space, heads_uv, heads_xy, samples, half)
     if not unc:
         return unc, 0
@@ -320,33 +346,64 @@ def _fill(space, heads_uv, heads_xy, samples, half, wmin, smin):
                 for item in table.get((i, j), ()):
                     yield item
 
+    rows = [h[1] for h in heads_uv]
+    cols = [h[0] for h in heads_uv]
+
+    valid = {}
+    memo = {}                 # midpoint -> inside (line of sight)
+
+    def _variants(cd):
+        """The spot itself, then (aligned) the spot moved onto a row /
+        column."""
+        yield cd, 0
+        if not aligned:
+            return
+        vr, uc = _line_near(rows, cd[1]), _line_near(cols, cd[0])
+        for u, v, n in ((cd[0], vr, 1), (uc, cd[1], 1), (uc, vr, 2)):
+            if u is None or v is None or (u == cd[0] and v == cd[1]):
+                continue
+            x, y = _rot(u, v, c, s)
+            key = (round(u, 4), round(v, 4))
+            if key not in valid:
+                valid[key] = _valid(space, x, y, wmin)
+            if valid[key]:
+                yield (u, v, x, y), n
+
     added = 0
     stuck = []
     while unc and added < MAX_FILL:
         tgt = unc[0]
         best, gain = None, 0
+        al_best, al_gain, al_n = None, 0, 0
         local = [p for p in unc if abs(p[0] - tgt[0]) <= 2 * half and abs(p[1] - tgt[1]) <= 2 * half]
-        for cd in _near(cands, tgt[0], tgt[1], 1):
-            if abs(cd[0] - tgt[0]) > half or abs(cd[1] - tgt[1]) > half:
-                continue
-            if any(math.hypot(cd[2] - h[0], cd[3] - h[1]) < smin
-                   for h in _near(heads, cd[0], cd[1], reach)):
-                continue
-            g = 0
-            for smp in local:
-                if _covers(space, (cd[0], cd[1]), (cd[2], cd[3]), smp, half):
-                    g += 1
-            if g > gain:
-                best, gain = cd, g
+        for cd0 in _near(cands, tgt[0], tgt[1], 1):
+            for cd, n in _variants(cd0):
+                if abs(cd[0] - tgt[0]) > half or abs(cd[1] - tgt[1]) > half:
+                    continue
+                if any(math.hypot(cd[2] - h[0], cd[3] - h[1]) < smin
+                       for h in _near(heads, cd[0], cd[1], reach)):
+                    continue
+                g = 0
+                for smp in local:
+                    if _covers(space, (cd[0], cd[1]), (cd[2], cd[3]), smp, half, memo):
+                        g += 1
+                if g > gain:
+                    best, gain = cd, g
+                if n and (n, g) > (al_n, al_gain):
+                    al_best, al_gain, al_n = cd, g, n
+        if aligned and al_best is not None and al_gain >= FILL_ALIGNED * gain:
+            best = al_best
         if best is None:
             stuck.append(unc.pop(0))      # nothing can cover it: report it
             continue
         heads_uv.append((best[0], best[1]))
         heads_xy.append((best[2], best[3]))
         heads.setdefault(_key(best[0], best[1]), []).append((best[2], best[3]))
+        rows.append(best[1])
+        cols.append(best[0])
         added += 1
         unc = [p for p in unc
-               if not _covers(space, (best[0], best[1]), (best[2], best[3]), p, half)]
+               if not _covers(space, (best[0], best[1]), (best[2], best[3]), p, half, memo)]
     return unc + stuck, added
 
 
@@ -355,27 +412,128 @@ def _fill(space, heads_uv, heads_xy, samples, half, wmin, smin):
 # --------------------------------------------------------------------------
 RECT_TOL = 20 * MM       # an edge this close to the axes is square
 MIN_RECT = 500 * MM      # thinner rectangles (niches, jogs) get no grid
+JOG = 600 * MM           # walls closer than this are flattened into one
+SNAP_ABS = 100 * MM      # an edge off the axis by this much is still square
+SNAP_TAN = math.tan(math.radians(1.5))   # ... or by this angle
+CLEAN_AREA = 0.03        # cleaning may change the area by this share at most
+
+
+def _poly_area(pl):
+    a = 0.0
+    n = len(pl)
+    for i in range(n):
+        a += pl[i][0] * pl[(i + 1) % n][1] - pl[(i + 1) % n][0] * pl[i][1]
+    return a / 2.0
+
+
+def _drop_redundant(pl):
+    """Remove repeated points and points on a straight run (axis polygons)."""
+    eps = 1e-6
+    changed = True
+    while changed and len(pl) > 4:
+        changed = False
+        n = len(pl)
+        for i in range(n):
+            a, b, d = pl[i - 1], pl[i], pl[(i + 1) % n]
+            same = abs(a[0] - b[0]) < eps and abs(a[1] - b[1]) < eps
+            on_u = abs(a[0] - b[0]) < eps and abs(b[0] - d[0]) < eps
+            on_v = abs(a[1] - b[1]) < eps and abs(b[1] - d[1]) < eps
+            if same or on_u or on_v:
+                pl = pl[:i] + pl[i + 1:]
+                changed = True
+                break
+    return pl
+
+
+def _cluster(values):
+    """values [(coord, weight)] -> {coord: merged coord}: coords closer than
+    JOG become the coord of the heaviest (longest edge) among them."""
+    out = {}
+    group = []
+    for v, w in sorted(values) + [(None, 0.0)]:
+        if group and (v is None or v - group[-1][0] >= JOG):
+            keep = max(group, key=lambda g: g[1])[0]
+            for g in group:
+                out[g[0]] = keep
+            group = []
+        if v is not None:
+            group.append((v, w))
+    return out
+
+
+def _clean_outline(pl):
+    """Square up a nearly right-angled outline (grid frame, (u, v) points):
+    edges within SNAP_ABS / 1.5 deg of an axis go onto it, jogs thinner than
+    JOG are flattened (the longer wall wins). Returns (points, None),
+    or (None, reason) when the outline is not right-angled."""
+    n = len(pl)
+    kinds = []
+    worst = 0.0
+    for i in range(n):
+        (u0, v0), (u1, v1) = pl[i], pl[(i + 1) % n]
+        du, dv = abs(u1 - u0), abs(v1 - v0)
+        off = min(du, dv)
+        if off > max(SNAP_ABS, SNAP_TAN * max(du, dv)):
+            worst = max(worst, off)
+            kinds.append(None)
+        else:
+            kinds.append(u"h" if du >= dv else u"v")
+    if worst:
+        return None, u"outline not right-angled (an edge is {:.0f} mm off square)".format(
+            worst / MM)
+    # runs of edges of one kind -> one wall each (coordinate, length)
+    start = 0
+    while kinds[start] == kinds[start - 1] and start < n - 1:
+        start += 1
+    runs = []
+    for k in range(n):
+        i = (start + k) % n
+        (u0, v0), (u1, v1) = pl[i], pl[(i + 1) % n]
+        L = math.hypot(u1 - u0, v1 - v0)
+        co = (v0 + v1) / 2.0 if kinds[i] == u"h" else (u0 + u1) / 2.0
+        if runs and runs[-1][0] == kinds[i]:
+            r = runs[-1]
+            r[1] = (r[1] * r[2] + co * L) / max(r[2] + L, 1e-9)
+            r[2] += L
+        else:
+            runs.append([kinds[i], co, L])
+    if len(runs) < 4 or len(runs) % 2:
+        return None, u"outline not right-angled"
+    hmap = _cluster([(r[1], r[2]) for r in runs if r[0] == u"h"])
+    vmap = _cluster([(r[1], r[2]) for r in runs if r[0] == u"v"])
+    out = []
+    m = len(runs)
+    for k in range(m):
+        a, b = runs[k], runs[(k + 1) % m]
+        if a[0] == u"h":
+            out.append((vmap[b[1]], hmap[a[1]]))
+        else:
+            out.append((vmap[a[1]], hmap[b[1]]))
+    out = _drop_redundant(out)
+    a0, a1 = abs(_poly_area(pl)), abs(_poly_area(out)) if len(out) >= 4 else 0.0
+    if len(out) < 4 or abs(a1 - a0) > CLEAN_AREA * a0:
+        return None, u"outline too irregular to square up"
+    return out, None
 
 
 def _rect_splits(space, c, s):
     """Rectangle decompositions of a right-angled outline (grid frame):
-    [rects cut along u, rects cut along v] ([[whole]] for a rectangle);
-    [] for other shapes and for spaces traced from walls."""
+    ([rects cut along u, rects cut along v], reason). [[whole]] for a
+    rectangle; [] with the reason for other shapes and for spaces traced
+    from walls. The outline is squared up first (_clean_outline): the
+    rectangles only plan the heads, every check uses the real space."""
     outer = getattr(space, "outer", None)
     if not outer:
-        return []
-    pl = [_rot(x, y, c, -s) for x, y in outer]
-    n = len(pl)
-    for i in range(n):
-        (u0, v0), (u1, v1) = pl[i], pl[(i + 1) % n]
-        if abs(u0 - u1) > RECT_TOL and abs(v0 - v1) > RECT_TOL:
-            return []
+        return [], u"traced from walls"
+    pl, why = _clean_outline([_rot(x, y, c, -s) for x, y in outer])
+    if pl is None:
+        return [], why
     out = []
     for axis in (0, 1):
         rects = _slabs(pl, axis)
         if rects and rects not in out:
             out.append(rects)
-    return out
+    return out, None
 
 
 def _slabs(pl, axis):
@@ -596,15 +754,18 @@ def _grid(space, c, s, ext, sx, sy, ou, ov, rl):
 # NFPA checks per head
 # --------------------------------------------------------------------------
 def _ray(space, x, y, dx, dy, limit):
-    """Distance from (x, y) along (dx, dy) to the space's edge (<= limit)."""
-    step = 50 * MM
+    """Distance from (x, y) along (dx, dy) to the space's wall (<= limit).
+    Columns inside the space don't stop it: they are obstructions, not the
+    walls S and L are measured to."""
+    inside = getattr(space, "contains_outline", space.contains)
+    step = 100 * MM
     d = 0.0
     while d < limit:
-        if not space.contains(x + dx * (d + step), y + dy * (d + step)):
+        if not inside(x + dx * (d + step), y + dy * (d + step)):
             lo, hi = d, d + step           # refine to ~1 mm
-            for _ in range(6):
+            for _ in range(7):
                 mid = (lo + hi) / 2.0
-                if space.contains(x + dx * mid, y + dy * mid):
+                if inside(x + dx * mid, y + dy * mid):
                     lo = mid
                 else:
                     hi = mid
@@ -613,14 +774,15 @@ def _ray(space, x, y, dx, dy, limit):
     return limit
 
 
-def head_sl(space, heads_uv, heads_xy, c, s, smax):
+def head_sl(space, heads_uv, heads_xy, c, s, smax, idxs=None, rays=None):
     """(S, L) per head: S along the rows (u), L across (v). Each side is the
     distance to the next head in line (if no wall comes first) or twice the
-    distance to the wall."""
+    distance to the wall. idxs: only these heads (same order); rays: a dict
+    that caches wall distances by head position between calls."""
     out = []
     limit = 2.0 * smax
     n = len(heads_uv)
-    for i in range(n):
+    for i in (range(n) if idxs is None else idxs):
         u, v = heads_uv[i]
         x, y = heads_xy[i]
 
@@ -642,9 +804,14 @@ def head_sl(space, heads_uv, heads_xy, c, s, smax):
                     cone = d
             if best is None:
                 best = cone
-            du, dv = (sign, 0.0) if axis == 0 else (0.0, sign)
-            dx, dy = _rot(du, dv, c, s)
-            wall = _ray(space, x, y, dx, dy, limit)
+            key = (round(x, 5), round(y, 5), axis, sign)
+            wall = rays.get(key) if rays is not None else None
+            if wall is None:
+                du, dv = (sign, 0.0) if axis == 0 else (0.0, sign)
+                dx, dy = _rot(du, dv, c, s)
+                wall = _ray(space, x, y, dx, dy, limit)
+                if rays is not None:
+                    rays[key] = wall
             if best is not None and best <= wall + 1e-6:
                 return best
             return 2.0 * wall
@@ -665,12 +832,144 @@ def _min_pair(heads_xy):
     return best
 
 
+def _bad_head(S, L, rl):
+    return S > rl.smax + TOL or L > rl.smax + TOL or S * L > rl.amax * 1.002
+
+
 def _violations(sl, rl):
-    bad = 0
+    return sum(1 for S, L in sl if _bad_head(S, L, rl))
+
+
+def _excess(sl, rl):
+    """How far past the limits (with their slack) the heads are, in ft;
+    area over the limit counts as area / smax."""
+    e = 0.0
+    smax, amax = rl.smax + TOL, rl.amax * 1.002
     for S, L in sl:
-        if S > rl.smax + TOL or L > rl.smax + TOL or S * L > rl.amax * 1.002:
-            bad += 1
-    return bad
+        e += max(0.0, S - smax) + max(0.0, L - smax)
+        e += max(0.0, S * L - amax) / rl.smax
+    return e
+
+
+FIX_PASSES = 3
+FIX_STEP = 150 * MM
+FIX_SECONDS = 4.0        # per space, all candidates together
+# a head split in two: (half the gap, shift of the pair) as shares of its S / L
+SPLITS = [(f, m) for f in (0.25, 0.3, 1.0 / 3.0) for m in (0.0, -0.15, 0.15)]
+
+
+def _fix_violations(space, huv, hxy, c, s, rl, samples, deadline):
+    """Move, else split, heads that break S / L / S x L, as long as that
+    lowers (violations, excess) around them and opens no gap in coverage.
+    Edits huv / hxy in place; returns (moved, added)."""
+    rays = {}
+    reach = 2.5 * rl.smax
+    moved = added = 0
+
+    def near(p):
+        return [j for j in range(len(huv))
+                if abs(huv[j][0] - p[0]) <= reach and abs(huv[j][1] - p[1]) <= reach]
+
+    def score(idxs):
+        sl = head_sl(space, huv, hxy, c, s, rl.smax, idxs, rays)
+        return (_violations(sl, rl), round(_excess(sl, rl), 3))
+
+    def at_risk(i):
+        """Samples head i covers now: the only ones a move can uncover."""
+        h = rl.half
+        u, v = huv[i]
+        return [m for m in samples if abs(m[0] - u) <= h and abs(m[1] - v) <= h
+                and _covers(space, huv[i], hxy[i], m, h)]
+
+    def gaps(smp):
+        return len(_uncovered(space, huv, hxy, smp, rl.half))
+
+    def spaced(x, y, others):
+        return all(math.hypot(x - hxy[j][0], y - hxy[j][1]) >= rl.smin - 1e-6
+                   for j in others)
+
+    steps = int(0.5 * rl.smax / FIX_STEP)
+    moves = []
+    for k in range(1, steps + 1):
+        d = k * FIX_STEP
+        for du, dv in ((d, 0), (-d, 0), (0, d), (0, -d),
+                       (d, d), (-d, d), (d, -d), (-d, -d)):
+            moves.append((du, dv))
+    for _ in range(FIX_PASSES):
+        sl = head_sl(space, huv, hxy, c, s, rl.smax, None, rays)
+        bad = [i for i in range(len(sl)) if _bad_head(sl[i][0], sl[i][1], rl)]
+        if not bad:
+            break
+        changed = False
+        for i in bad:
+            if time.time() > deadline:
+                return moved, added
+            u, v = huv[i]
+            nb = near((u, v))
+            base = score(nb)
+            if base[0] == 0:
+                continue
+            smp = at_risk(i)
+            gaps0 = 0
+            others = [j for j in nb if j != i]
+            orig = (huv[i], hxy[i])
+            own0 = score([i])
+            # 1) move
+            best = None
+            for du, dv in moves:
+                nu, nv = u + du, v + dv
+                x, y = _rot(nu, nv, c, s)
+                if not _valid(space, x, y, rl.wmin) or not spaced(x, y, others):
+                    continue
+                huv[i], hxy[i] = (nu, nv), (x, y)
+                if score([i]) < own0:           # cheap test on the head first
+                    sc = score(nb)
+                    if sc < base and (best is None or sc < best[0]) and gaps(smp) <= gaps0:
+                        best = (sc, (nu, nv), (x, y))
+                huv[i], hxy[i] = orig
+            if best is not None:
+                huv[i], hxy[i] = best[1], best[2]
+                moved += 1
+                changed = True
+                continue
+            # 2) split along the axis that breaks the limits most
+            S, L = head_sl(space, huv, hxy, c, s, rl.smax, [i], rays)[0]
+            for axis in ((0, 1) if S >= L else (1, 0)):
+                ext = S if axis == 0 else L
+                for f, shift in SPLITS:
+                    d = ext * f
+                    m = ext * shift
+                    pts = []
+                    for sign in (-1, 1):
+                        off = m + sign * d
+                        pu = (u + off, v) if axis == 0 else (u, v + off)
+                        x, y = _rot(pu[0], pu[1], c, s)
+                        p = _nudge(space, x, y, c, s, 0.3 * d, rl.wmin)
+                        if p is None or not spaced(p[0], p[1], others):
+                            break
+                        pts.append(p)
+                    if len(pts) < 2 or math.hypot(pts[0][0] - pts[1][0],
+                                                  pts[0][1] - pts[1][1]) < rl.smin - 1e-6:
+                        continue
+                    huv[i], hxy[i] = _rot(pts[0][0], pts[0][1], c, -s), pts[0]
+                    huv.append(_rot(pts[1][0], pts[1][1], c, -s))
+                    hxy.append(pts[1])
+                    sc = score(nb + [len(huv) - 1])
+                    if sc < base and (best is None or sc < best[0]) and gaps(smp) <= gaps0:
+                        best = (sc, pts)
+                    huv.pop()
+                    hxy.pop()
+                    huv[i], hxy[i] = orig
+            if best is not None:
+                p0, p1 = best[1]
+                huv[i], hxy[i] = _rot(p0[0], p0[1], c, -s), p0
+                huv.append(_rot(p1[0], p1[1], c, -s))
+                hxy.append(p1)
+                added += 1
+                changed = True
+        if not changed:
+            break
+    return moved, added
 
 
 def _rows_of(heads_uv):
@@ -685,7 +984,7 @@ def _rows_of(heads_uv):
 # layout of one space
 # --------------------------------------------------------------------------
 class _Cand(object):
-    def __init__(self, angle, huv, hxy, unc, added, method, spacing):
+    def __init__(self, angle, huv, hxy, unc, added, method, spacing, samples):
         self.angle = angle
         self.huv = huv
         self.hxy = hxy
@@ -693,12 +992,40 @@ class _Cand(object):
         self.added = added
         self.method = method
         self.spacing = spacing
+        self.samples = samples
         self.sl = []
         self.viol = 0
+        self.excess = 0.0
+        self.moved = 0
 
-    def key(self):
-        return (1 if self.unc else 0, self.viol, len(self.hxy), _rows_of(self.huv),
-                len(self.unc))
+    def gaps(self, rl):
+        """Uncovered spots counted like heads in breach: their area over
+        the max area per head, rounded up."""
+        if not self.unc:
+            return 0
+        return int(math.ceil(len(self.unc) * SAMPLE * SAMPLE / rl.amax - 1e-9))
+
+    def key(self, rl):
+        """Fewest breaches (and least excess), then fewest heads, then the
+        tidiest: fewest heads off the pattern, fewest rows."""
+        return (self.viol + self.gaps(rl), round(self.excess, 2), len(self.hxy),
+                self.added + self.moved, _rows_of(self.huv), len(self.unc))
+
+
+N_CHECKED = 8            # candidates that get the NFPA check and the fixer
+
+
+def _fills(space, huv, hxy, samples, rl, c, s, modes=(True, False)):
+    """The layout repaired once per mode: extra heads kept on the rows /
+    columns (True) or anywhere (False). [(huv, hxy, uncovered, added)],
+    repeats dropped."""
+    out = []
+    for aligned in modes:
+        u2, x2 = list(huv), list(hxy)
+        unc, added = _fill(space, u2, x2, samples, rl.half, rl.wmin, rl.smin, c, s, aligned)
+        if not any(x2 == o[1] for o in out):
+            out.append((u2, x2, unc, added))
+    return out
 
 
 def layout_area(space, opts):
@@ -713,14 +1040,17 @@ def layout_area(space, opts):
         if samples:
             frames.append((ang, c, s, ext, samples))
     # 1) right-angled spaces: rectangles, exact minimum count
+    no_rect = None
     for ang, c, s, ext, samples in frames:
-        for rects in _rect_splits(space, c, s):
+        splits, why = _rect_splits(space, c, s)
+        no_rect = no_rect or why
+        for rects in splits:
             huv, hxy, spacing = _rect_layout(space, c, s, rects, rl)
             if not hxy:
                 continue
-            unc, added = _fill(space, huv, hxy, samples, rl.half, rl.wmin, rl.smin)
-            cands.append(_Cand(ang, huv, hxy, unc, added,
-                               u"rectangles" if len(rects) > 1 else u"rectangle", spacing))
+            method = u"rectangles" if len(rects) > 1 else u"rectangle"
+            for huv2, hxy2, unc, added in _fills(space, huv, hxy, samples, rl, c, s):
+                cands.append(_Cand(ang, huv2, hxy2, unc, added, method, spacing, samples))
     # 2) grid search over pitch / offset; only grids that could beat a clean
     #    rectangle layout (fewer heads before repair) get the greedy repair
     clean = [len(cd.hxy) for cd in cands if not cd.unc]
@@ -733,19 +1063,48 @@ def layout_area(space, opts):
                 grids.append((len(hxy), ang, samples, (sx, sy), huv, hxy))
     grids.sort(key=lambda g: g[0])
     for n, ang, samples, spacing, huv, hxy in grids[:GRID_TRIALS_FILLED]:
-        unc, added = _fill(space, huv, hxy, samples, rl.half, rl.wmin, rl.smin)
-        cands.append(_Cand(ang, huv, hxy, unc, added, u"grid", spacing))
+        c, s = math.cos(ang), math.sin(ang)
+        for huv2, hxy2, unc, added in _fills(space, huv, hxy, samples, rl, c, s):
+            cands.append(_Cand(ang, huv2, hxy2, unc, added, u"grid", spacing, samples))
     if not cands:
         lay.skipped = u"space too small, or no spot keeps {:g} mm off the walls".format(
             opts.min_wall_mm)
         return lay
-    # NFPA check on the few best, then pick
-    cands.sort(key=lambda cd: (1 if cd.unc else 0, len(cd.hxy)))
-    for cd in cands[:6]:
+    # NFPA check on the few best, fix what breaks it, then pick
+    # rectangle layouts always get checked: grids with fewer heads but
+    # breaches must not crowd them out
+    cands.sort(key=lambda cd: (cd.gaps(rl), len(cd.hxy)))
+    rect_c = [cd for cd in cands if cd.method != u"grid"][:N_CHECKED // 2]
+    grid_c = [cd for cd in cands if cd.method == u"grid"]
+    checked = rect_c + grid_c[:N_CHECKED - len(rect_c)]
+    for cd in checked:
         c, s = math.cos(cd.angle), math.sin(cd.angle)
         cd.sl = head_sl(space, cd.huv, cd.hxy, c, s, rl.smax)
         cd.viol = _violations(cd.sl, rl)
-    best = min(cands[:6], key=lambda cd: cd.key())
+        cd.excess = _excess(cd.sl, rl)
+    # fix the ones in breach that could still beat the best clean layout,
+    # most promising first
+    deadline = time.time() + FIX_SECONDS
+    for cd in sorted(checked, key=lambda k: k.key(rl)):
+        clean = [len(k.hxy) for k in checked if not k.viol and not k.gaps(rl)]
+        if not cd.viol or (clean and (len(cd.hxy) > min(clean) or (
+                len(cd.hxy) == min(clean) and cd.method == u"grid"))):
+            continue
+        if time.time() > deadline:
+            break
+        c, s = math.cos(cd.angle), math.sin(cd.angle)
+        cd.moved, extra = _fix_violations(space, cd.huv, cd.hxy, c, s, rl,
+                                          cd.samples, deadline)
+        if cd.moved or extra:
+            cd.added += extra
+            cd.unc = _uncovered(space, cd.huv, cd.hxy, cd.samples, rl.half)
+            cd.sl = head_sl(space, cd.huv, cd.hxy, c, s, rl.smax)
+            cd.viol = _violations(cd.sl, rl)
+            cd.excess = _excess(cd.sl, rl)
+    best = min(checked, key=lambda cd: cd.key(rl))
+    for cd in sorted(checked, key=lambda k: k.key(rl)):
+        lay.candidates.append((cd.method, int(round(math.degrees(cd.angle))) % 180,
+                               len(cd.hxy), cd.viol + cd.gaps(rl), cd is best))
     lay.heads = list(best.hxy)
     lay.sl = list(best.sl)
     lay.angle = best.angle
@@ -753,9 +1112,14 @@ def layout_area(space, opts):
     lay.uncovered = len(best.unc)
     lay.rows = _rows_of(best.huv)
     lay.method = best.method
+    if best.method == u"grid" and no_rect:
+        lay.method = u"grid ({})".format(no_rect)
     _checks(lay, best, rl, opts)
     if best.added:
         lay.warnings.append(u"{} extra head(s) for corners/notches".format(best.added))
+    if best.moved:
+        lay.warnings.append(u"{} head(s) moved off the pattern to meet NFPA 13".format(
+            best.moved))
     return lay
 
 

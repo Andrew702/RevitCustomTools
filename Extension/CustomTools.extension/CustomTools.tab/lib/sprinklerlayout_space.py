@@ -362,6 +362,11 @@ class PolySpace(Space):
                 return False
         return True
 
+    def contains_outline(self, x, y):
+        """Inside the outline, columns / holes ignored: the walls that bound
+        S and L (a column is an obstruction, not a wall)."""
+        return point_in_poly(x, y, self.outer)
+
     def clearance(self, x, y):
         best = 1e9
         for a, b in self.edges:
@@ -521,15 +526,6 @@ def room_at(rooms, x, y):
     return None
 
 
-def rooms_in_box(rooms, x0, y0, x1, y1):
-    out = []
-    for rr in rooms:
-        p = rr.link.t.OfPoint(rr.room.Location.Point)
-        if x0 <= p.X <= x1 and y0 <= p.Y <= y1:
-            out.append(rr)
-    return out
-
-
 def space_from_room(rr, links):
     opts = DB.SpatialElementBoundaryOptions()
     opts.SpatialElementBoundaryLocation = DB.SpatialElementBoundaryLocation.Finish
@@ -668,48 +664,6 @@ def space_from_polygon(pts, z, links, n, holes=None, name=None):
     if cols:
         sp.notes.append(u"{} column(s) inside".format(len(cols)))
     return sp, None
-
-
-LOOP_TOL = 5 * MM        # line ends this close count as joined
-
-
-def chain_loops(curves):
-    """Closed loops from loose drawn curves.
-    curves: [[(x, y), ...]] each curve's points in order (start ... end).
-    Returns (loops, open_count): loops are [(x, y), ...] corner lists
-    (closing point not repeated); open_count = curves that close no loop."""
-    left = [list(c) for c in curves if len(c) >= 2]
-    loops = []
-    opened = 0
-
-    def near(p, q):
-        return math.hypot(p[0] - q[0], p[1] - q[1]) <= LOOP_TOL
-
-    while left:
-        chain = left.pop(0)
-        start = chain[0]
-        closed = near(chain[-1], start) and len(chain) > 2
-        grew = True
-        while not closed and grew:
-            grew = False
-            end = chain[-1]
-            for i, c in enumerate(left):
-                if near(c[0], end):
-                    seg = c
-                elif near(c[-1], end):
-                    seg = list(reversed(c))
-                else:
-                    continue
-                chain.extend(seg[1:])
-                left.pop(i)
-                grew = True
-                break
-            closed = near(chain[-1], start) and len(chain) > 2
-        if closed:
-            loops.append(chain[:-1])
-        else:
-            opened += 1
-    return loops, opened
 
 
 def nest_loops(loops):

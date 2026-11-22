@@ -78,16 +78,14 @@ class SprinklerDialog(forms.WPFWindow):
         self.HazardBox.SelectedItem = opts.hazard
         self._fill_values()
         self.HeightBox.Text = _fmt(opts.height_mm)
-        self._picks = {core.PICK_CLICK: self.ClickRadio, core.PICK_BOX: self.BoxRadio,
-                       core.PICK_TRACE: self.TraceRadio, core.PICK_WALLS: self.WallsRadio,
-                       core.PICK_LINES: self.LinesRadio, core.PICK_SKETCH: self.SketchRadio}
+        self._picks = {core.PICK_CLICK: self.ClickRadio, core.PICK_SKETCH: self.SketchRadio}
         self._picks.get(opts.pick_mode, self.ClickRadio).IsChecked = True
         self.SkipExistingCheck.IsChecked = opts.skip_existing
         self._radios[opts.kind].IsChecked = True
         self._cur_kind = opts.kind
         self._fill_types(opts.kind, opts.type_by_kind.get(opts.kind))
         if dry_run:
-            self.Title = u"Distribute Sprinklers V1.1 (dry run)"
+            self.Title = u"Distribute Sprinklers V1.2 (dry run)"
 
         for kind, rb in self._radios.items():
             rb.Checked += self._make_kind_handler(kind)

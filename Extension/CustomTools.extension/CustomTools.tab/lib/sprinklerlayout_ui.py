@@ -8,7 +8,7 @@ import json
 import time
 
 from pyrevit import revit, forms, script, DB, EXEC_PARAMS
-from Autodesk.Revit.UI.Selection import ObjectType, ObjectSnapTypes, PickBoxStyle, ISelectionFilter
+from Autodesk.Revit.UI.Selection import ObjectSnapTypes
 from Autodesk.Revit.Exceptions import OperationCanceledException
 
 import sprinklerlayout_core as core
@@ -42,23 +42,6 @@ def _save_options(opts):
         pass
 
 
-class _LinkedWallFilter(ISelectionFilter):
-    def __init__(self, doc):
-        self.doc = doc
-
-    def AllowElement(self, el):
-        return isinstance(el, DB.RevitLinkInstance)
-
-    def AllowReference(self, ref, pt):
-        try:
-            inst = self.doc.GetElement(ref.ElementId)
-            ld = inst.GetLinkDocument()
-            el = ld.GetElement(ref.LinkedElementId)
-            return isinstance(el, DB.Wall)
-        except Exception:
-            return False
-
-
 def _sprinkler_types(doc):
     out = []
     syms = (DB.FilteredElementCollector(doc)
@@ -71,6 +54,30 @@ def _sprinkler_types(doc):
         out.append((label, s.Id, core.placement_ok(s)))
     out.sort(key=lambda t: t[0])
     return out
+
+
+def _saved_level(doc, view, view_key, opts):
+    """Same view as last time: the level chosen then; otherwise the view's
+    own level. Sets opts.level_id (None if neither)."""
+    opts.level_id = None
+    if opts.level_view == view_key and opts.level_name:
+        for lv in DB.FilteredElementCollector(doc).OfClass(DB.Level):
+            if spc.elem_name(lv) == opts.level_name:
+                opts.level_id = lv.Id
+                break
+    if opts.level_id is None and view.GenLevel is not None:
+        opts.level_id = view.GenLevel.Id
+
+
+def _saved_symbol(opts, types):
+    """Set opts.symbol_id from the type last used for opts.kind; False when
+    it is no longer loaded or can't be placed."""
+    want = opts.type_by_kind.get(opts.kind)
+    for label, tid, ok in types:
+        if ok and label == want:
+            opts.symbol_id = tid
+            return True
+    return False
 
 
 def _host_levels(doc):
@@ -124,115 +131,6 @@ def _pick_clicks(uidoc, links, rooms, z, failures):
     return spaces
 
 
-def _pick_box(uidoc, links, rooms, failures):
-    try:
-        box = uidoc.Selection.PickBox(PickBoxStyle.Enclosing,
-                                      u"Drag a box over the rooms to fill")
-    except OperationCanceledException:
-        return []
-    x0, x1 = sorted((box.Min.X, box.Max.X))
-    y0, y1 = sorted((box.Min.Y, box.Max.Y))
-    spaces = []
-    found = spc.rooms_in_box(rooms, x0, y0, x1, y1)
-    if not found:
-        failures.append((u"box", u"no linked room centre inside the box on this "
-                                 u"level (use Click mode for spaces without rooms)"))
-    for rr in found:
-        try:
-            sp = spc.space_from_room(rr, links)
-        except Exception as ex:
-            sp = None
-            failures.append((u"room {} {}".format(rr.room.Number, spc.room_name(rr.room)),
-                             u"boundary: {}".format(ex)))
-            continue
-        if sp is not None:
-            spaces.append(sp)
-    return spaces
-
-
-def _pick_trace(doc, uidoc, view, links, z, failures):
-    """The user clicks the corners of each space (snaps on), Esc closes it;
-    Esc on the first corner of the next one ends. Preview lines stay until
-    the end and are then rolled back (Measure Polyline's sketch)."""
-    import measurearea_core as ma
-    spaces = []
-    sketch = ma.Sketch(doc, uidoc, view)
-    try:
-        if not sketch.start():
-            failures.append((u"trace", u"the view has no work plane to click on"))
-            return spaces
-        k = 0
-        while True:
-            k += 1
-            pts, n = ma.pick_polyline(
-                sketch, 50 * MM,
-                prefix=u"Distribute Sprinklers - space {} (Esc on corner 1 = done)".format(k))
-            if pts is None:
-                if n:
-                    failures.append((u"traced space {}".format(k),
-                                     u"fewer than 3 corners"))
-                break
-            sp, why = spc.space_from_polygon([(p.X, p.Y) for p in pts], z, links, k)
-            if sp is None:
-                failures.append((u"traced space {}".format(k), why))
-                continue
-            spaces.append(sp)
-    finally:
-        sketch.close()          # removes the preview lines, nothing on Undo
-    return spaces
-
-
-def _pick_walls(doc, uidoc, links, z, failures):
-    """For each space: pick the linked walls around it (Finish), then click
-    inside it. Only those walls (and linked columns) bound the space."""
-    by_id = dict((lk.id, lk) for lk in links)
-    spaces = []
-    k = 0
-    while True:
-        k += 1
-        try:
-            refs = uidoc.Selection.PickObjects(
-                ObjectType.LinkedElement, _LinkedWallFilter(doc),
-                u"Space {}: pick the linked walls around it, then Finish  |  "
-                u"Esc when all spaces are done".format(k))
-        except OperationCanceledException:
-            break
-        if not refs:
-            break
-        pairs = []
-        for ref in refs:
-            lk = by_id.get(eid_int(ref.ElementId))
-            if lk is None:
-                continue
-            w = lk.doc.GetElement(ref.LinkedElementId)
-            if isinstance(w, DB.Wall):
-                pairs.append((w, lk))
-        try:
-            p = uidoc.Selection.PickPoint(
-                getattr(ObjectSnapTypes, "None"),
-                u"Space {}: click inside the space".format(k))
-        except OperationCanceledException:
-            break
-        try:
-            sp, why = spc.space_from_walls(links, p.X, p.Y, z, walls=pairs)
-        except Exception as ex:
-            sp, why = None, u"tracing walls: {}".format(ex)
-        if sp is None:
-            failures.append((u"space {} ({} wall(s) picked)".format(k, len(pairs)), why))
-            continue
-        sp.name = u"Picked walls {}".format(k)
-        spaces.append(sp)
-    return spaces
-
-
-class _LineFilter(ISelectionFilter):
-    def AllowElement(self, el):
-        return isinstance(el, DB.CurveElement)
-
-    def AllowReference(self, ref, pt):
-        return False
-
-
 def _curve_xy(curve):
     try:
         pts = list(curve.Tessellate())
@@ -241,47 +139,8 @@ def _curve_xy(curve):
     return [(p.X, p.Y) for p in pts]
 
 
-def _pick_lines(doc, uidoc, links, z, failures, preselected):
-    """Spaces from closed loops of lines the user drew (detail or model
-    lines; arcs too). Loops inside loops are holes."""
-    lines = [doc.GetElement(i) for i in preselected]
-    lines = [el for el in lines if isinstance(el, DB.CurveElement)]
-    if not lines:
-        try:
-            refs = uidoc.Selection.PickObjects(
-                ObjectType.Element, _LineFilter(),
-                u"Select the lines of the closed outline(s) you drew, then Finish")
-        except OperationCanceledException:
-            return []
-        lines = [doc.GetElement(r.ElementId) for r in refs]
-    curves = []
-    for el in lines:
-        try:
-            curves.append(_curve_xy(el.GeometryCurve))
-        except Exception:
-            continue
-    loops, opened = spc.chain_loops(curves)
-    if opened:
-        failures.append((u"lines", u"{} line(s) don't close a loop (ends must meet "
-                                   u"within 5 mm)".format(opened)))
-    if not loops:
-        if not opened:
-            failures.append((u"lines", u"no closed outline in the selection"))
-        return []
-    spaces = []
-    for k, (outer, holes) in enumerate(spc.nest_loops(loops)):
-        sp, why = spc.space_from_polygon(outer, z, links, k + 1, holes=holes,
-                                         name=u"Outline {}".format(k + 1))
-        if sp is None:
-            failures.append((u"outline {}".format(k + 1), why))
-            continue
-        sp.key = (u"lines", k + 1)
-        spaces.append(sp)
-    return spaces
-
-
 # --------------------------------------------------------------------------
-# sketch mode: Revit's Filled Region sketch, then a second click
+# sketch mode: Revit's Filled Region sketch; the button runs again on Finish
 # --------------------------------------------------------------------------
 def _view_regions(doc, view):
     return [r for r in DB.FilteredElementCollector(doc, view.Id)
@@ -319,25 +178,33 @@ def _pending_sketches(doc, view, view_key, preselected):
     return [r for r in _view_regions(doc, view) if eid_int(r.Id) not in old]
 
 
-def _start_sketch(uidoc, doc, view, view_key):
-    known = _known_regions()
-    known[view_key] = [eid_int(r.Id) for r in _view_regions(doc, view)]
-    _save_known(known)
+def _start_sketch(uidoc, doc, view, view_key, dry_run):
+    """Open Revit's Filled Region sketch and leave a watcher that runs this
+    button again when the user clicks Finish."""
+    import sprinklerlayout_watch as watch
     from Autodesk.Revit.UI import RevitCommandId, PostableCommand
+    watch.disarm()
     cmd = RevitCommandId.LookupPostableCommandId(PostableCommand.FilledRegion)
     uiapp = uidoc.Application
     if not uiapp.CanPostCommand(cmd):
         forms.alert(u"Revit can't open the Filled Region sketch in this view.",
                     title=u"Distribute Sprinklers")
         return
-    forms.alert(u"Revit will now open the Filled Region sketch.\n\n"
-                u"1. Draw the room outline (Line, Arc, Pick Walls...). A loop drawn "
-                u"inside it becomes a hole. You can sketch several rooms, one region "
-                u"each.\n"
-                u"2. Click Finish (green check).\n"
-                u"3. Click Distribute Sprinklers again: your outlines become the "
-                u"spaces, and they are deleted once the heads are placed.",
-                title=u"Distribute Sprinklers - sketch")
+    ids = [eid_int(r.Id) for r in _view_regions(doc, view)]
+    known = _known_regions()
+    known[view_key] = ids
+    _save_known(known)
+    # the watcher needs this button's engine kept alive (bundle.yaml)
+    persistent = getattr(EXEC_PARAMS, "needs_persistent_engine", True)
+    button = watch.button_command() if persistent else None
+    if button is None:
+        forms.alert(u"Revit will now open the Filled Region sketch. Draw the outline, "
+                    u"click Finish, then click Distribute Sprinklers again "
+                    u"(the button could not be found to start it by itself).",
+                    title=u"Distribute Sprinklers - sketch")
+    else:
+        watch.arm(uiapp, doc, view.Id, ids, button,
+                  {"view": view_key, "dry_run": bool(dry_run)})
     uiapp.PostCommand(cmd)
 
 
@@ -414,8 +281,25 @@ def _summary_text(layouts):
     return u"\n".join(lines)
 
 
+def _report_grid_details(output, lay):
+    """When a space fell back to the grid search: the candidates and the
+    outline, so the layout can be reproduced."""
+    if not lay.method.startswith(u"grid") or not lay.candidates:
+        return
+    sp = lay.space
+    output.print_md(u"**{}**: layout candidates (heads / breaches): {}".format(
+        sp.label, u"; ".join(
+            u"{}{} {} deg {} / {}".format(u"> " if chosen else u"", m, a, n, b)
+            for m, a, n, b, chosen in lay.candidates)))
+    outer = getattr(sp, "outer", None)
+    if outer:
+        pts = u" ".join(u"{:.0f},{:.0f}".format(x * 304.8, y * 304.8) for x, y in outer)
+        output.print_md(u"Outline (host XY, mm, {} points{}): {}".format(
+            len(outer), u", {} hole(s)".format(len(sp.holes)) if sp.holes else u"", pts))
+
+
 def _report(output, layouts, failures, opts, symbol_label, dry_run, secs):
-    output.print_md(u"## Distribute Sprinklers V1.1{}".format(u" (dry run)" if dry_run else u""))
+    output.print_md(u"## Distribute Sprinklers V1.2{}".format(u" (dry run)" if dry_run else u""))
     output.print_md(u"{} / {} / {} mm above level **{}** / {}: max spacing {:g} mm, "
                     u"max {:g} m2 per head".format(
                         opts.kind, symbol_label, u"{:g}".format(opts.height_mm),
@@ -442,13 +326,18 @@ def _report(output, layouts, failures, opts, symbol_label, dry_run, secs):
             worst = u"-"
         nfpa = u"-" if l.skipped or not l.heads else (
             u"CHECK: " + u"; ".join(l.issues) if l.issues else u"OK")
+        notes = list(sp.notes)
+        if l.method:
+            notes.append(u"layout: {}".format(l.method))
         rows.append([sp.label, sp.source, u"{:.1f}".format(sp.area * 0.09290304),
                      len(l.heads), l.rows, spacing, worst, nfpa,
-                     status, u"; ".join(sp.notes + l.warnings) or u"-"])
+                     status, u"; ".join(notes + l.warnings) or u"-"])
     if rows:
         output.print_table(rows, columns=[u"Space", u"From", u"Area m2", u"Heads", u"Rows",
                                           u"Grid m", u"Max S / L m / S×L m2", u"NFPA 13",
                                           u"Result", u"Notes"])
+    for l in layouts:
+        _report_grid_details(output, l)
     output.print_md(u"_First-pass layout: obstructions (beams, ducts, lights), "
                     u"deflector distances, concealed spaces, stairs and shafts are "
                     u"not checked. To be reviewed and sealed by a licensed fire "
@@ -500,50 +389,47 @@ def run():
                     title=u"Distribute Sprinklers")
         return
 
-    levels = _host_levels(doc)
-    opts = _load_options()
-    # same view as last time: keep the level chosen then; otherwise start
-    # from the view's own level
+    import sprinklerlayout_watch as watch
+    watch.disarm()          # a sketch watcher left by an earlier click
     view_key = u"{}|{}".format(doc.Title, eid_int(view.Id))
-    opts.level_id = None
-    if opts.level_view == view_key and opts.level_name:
-        for lv in DB.FilteredElementCollector(doc).OfClass(DB.Level):
-            if spc.elem_name(lv) == opts.level_name:
-                opts.level_id = lv.Id
-                break
-    if opts.level_id is None and view.GenLevel is not None:
-        opts.level_id = view.GenLevel.Id
-    dlg = SprinklerDialog(types, levels, opts, dry_run)
-    dlg.ShowDialog()
-    if dlg.result is None:
-        return
-    opts = dlg.result
-    opts.level_view = view_key
-    opts.level_name = spc.elem_name(doc.GetElement(opts.level_id))
-    _save_options(opts)
+    opts = _load_options()
+    _saved_level(doc, view, view_key, opts)
+
+    # posted by the watcher after the user clicked Finish on the sketch:
+    # the dialog was OK'd before the sketch opened, so skip it
+    sketched = None
+    fired = watch.take_fired()
+    if fired is not None and fired.get("view") == view_key:
+        dry_run = bool(fired.get("dry_run"))     # a posted run is never shift-clicked
+        if opts.pick_mode == core.PICK_SKETCH:
+            sketched = _pending_sketches(doc, view, view_key, [])
+            if not (sketched and opts.level_id is not None and _saved_symbol(opts, types)):
+                sketched = None
+    if sketched is None:
+        dlg = SprinklerDialog(types, _host_levels(doc), opts, dry_run)
+        dlg.ShowDialog()
+        if dlg.result is None:
+            return
+        opts = dlg.result
+        opts.level_view = view_key
+        opts.level_name = spc.elem_name(doc.GetElement(opts.level_id))
+        _save_options(opts)
     symbol = doc.GetElement(opts.symbol_id)
     symbol_label = u"{} : {}".format(symbol.Family.Name, spc.elem_name(symbol))
 
     level = doc.GetElement(opts.level_id)
     opts.level_name = spc.elem_name(level)
     z = level.ProjectElevation
-    rooms = spc.rooms_on_level(links, z)
     failures = []
-    if opts.pick_mode == core.PICK_BOX:
-        spaces = _pick_box(uidoc, links, rooms, failures)
-    elif opts.pick_mode == core.PICK_TRACE:
-        spaces = _pick_trace(doc, uidoc, view, links, z, failures)
-    elif opts.pick_mode == core.PICK_WALLS:
-        spaces = _pick_walls(doc, uidoc, links, z, failures)
-    elif opts.pick_mode == core.PICK_LINES:
-        spaces = _pick_lines(doc, uidoc, links, z, failures, preselected)
-    elif opts.pick_mode == core.PICK_SKETCH:
-        sketched = _pending_sketches(doc, view, view_key, preselected)
+    if opts.pick_mode == core.PICK_SKETCH:
         if not sketched:
-            _start_sketch(uidoc, doc, view, view_key)
+            sketched = _pending_sketches(doc, view, view_key, preselected)
+        if not sketched:
+            _start_sketch(uidoc, doc, view, view_key, dry_run)
             return
         spaces = _spaces_from_regions(sketched, z, links, failures)
     else:
+        rooms = spc.rooms_on_level(links, z)
         spaces = _pick_clicks(uidoc, links, rooms, z, failures)
     if not spaces:
         if failures:
@@ -574,7 +460,7 @@ def run():
         _report(output, layouts, failures, opts, symbol_label, False, time.time() - t0)
         return
     if not forms.alert(_summary_text(layouts) + u"\n\nPlace them?",
-                       title=u"Distribute Sprinklers V1.1", yes=True, no=True):
+                       title=u"Distribute Sprinklers V1.2", yes=True, no=True):
         return
 
     tg = DB.TransactionGroup(doc, u"Distribute Sprinklers")
