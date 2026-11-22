@@ -2,6 +2,19 @@
 
 pyRevit extension for **Revit 2025**, written by Andrew Hany. It mostly holds MEP alignment, selection and measuring tools, plus a dockable palette.
 
+## Decisions go through Andrew
+- Don't assume. Anything not settled by the request, the code or this file is asked, not filled in:
+  dimensions, defaults, hazard class, which elements, scope.
+- Confirm design decisions one step at a time, before building on them: behaviour, geometry and
+  routing rules, NFPA interpretations, dialog options and their defaults, scope, new modules/files.
+- Ask in rounds of at most 4 related questions, recommended option first with its reason.
+  Wait for the answers before any step that depends on them.
+- Every plan opens with an "Assumptions" list; each item is marked confirmed or open.
+  No code is written while one is open.
+- Not asked: what the code or this file already decides (Py2/3 rules, Revit API rules, existing
+  patterns). Follow it and name it in the plan's Assumptions list.
+- If an answer changes an earlier decision, say what it changes before continuing.
+
 ## Setup (outside source control)
 The extension needs no third-party Python packages, but it does depend on the installs and settings below. None of them live in the repo.
 
