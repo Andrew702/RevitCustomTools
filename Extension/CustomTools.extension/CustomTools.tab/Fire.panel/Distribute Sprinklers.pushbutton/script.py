@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Distribute Sprinklers V1.2: lay out pendent or upright heads inside
+"""Distribute Sprinklers V1.3: lay out pendent or upright heads inside
 spaces of the linked architectural model, by NFPA 13 standard-spray spacing
 (fire-sprinkler-design skill method), and check every head.
 

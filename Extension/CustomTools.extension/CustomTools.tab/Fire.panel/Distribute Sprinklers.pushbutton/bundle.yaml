@@ -1,6 +1,6 @@
 title: |-
   Distribute
-  Sprinklers V1.2
+  Sprinklers V1.3
 tooltip: >-
   Lay out pendent or upright heads inside spaces of the linked architectural
   model, by NFPA 13 standard-spray spacing (Light, Ordinary 1/2, Extra 1/2
@@ -14,8 +14,9 @@ tooltip: >-
   4) Read the summary and confirm.
 
   Right-angled spaces get the exact minimum head count, rectangle by
-  rectangle, with their rows lined up; other shapes get the best grid plus
-  extra heads for pockets. Every head is checked (S, L, area per head,
+  rectangle with their rows lined up, or the main rectangle's pattern
+  carried into bays and notches; other shapes get the best grid plus extra
+  heads for pockets (free grids can be turned off in the dialog). Every head is checked (S, L, area per head,
   wall and head distances, coverage); heads that break a rule are moved or
   split, and a space that still fails is reported as CHECK. The hazard and coverage of each head are stored on it for Pipe &
   Size Sprinklers. One undo step.

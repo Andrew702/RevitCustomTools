@@ -81,11 +81,12 @@ class SprinklerDialog(forms.WPFWindow):
         self._picks = {core.PICK_CLICK: self.ClickRadio, core.PICK_SKETCH: self.SketchRadio}
         self._picks.get(opts.pick_mode, self.ClickRadio).IsChecked = True
         self.SkipExistingCheck.IsChecked = opts.skip_existing
+        self.UseGridCheck.IsChecked = opts.use_grid
         self._radios[opts.kind].IsChecked = True
         self._cur_kind = opts.kind
         self._fill_types(opts.kind, opts.type_by_kind.get(opts.kind))
         if dry_run:
-            self.Title = u"Distribute Sprinklers V1.2 (dry run)"
+            self.Title = u"Distribute Sprinklers V1.3 (dry run)"
 
         for kind, rb in self._radios.items():
             rb.Checked += self._make_kind_handler(kind)
@@ -186,6 +187,7 @@ class SprinklerDialog(forms.WPFWindow):
             if rb.IsChecked:
                 o.pick_mode = mode
         o.skip_existing = bool(self.SkipExistingCheck.IsChecked)
+        o.use_grid = bool(self.UseGridCheck.IsChecked)
         problem = _check_values(o)
         if problem:
             self.StatusText.Text = problem

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Layout and placement for "Distribute Sprinklers" (V1.2).
+"""Layout and placement for "Distribute Sprinklers" (V1.3).
 
 The layout follows the fire-sprinkler-design skill (scripts/fpdesign/
 layout.py), adapted to spaces that answer contains()/clearance() (linked
@@ -13,7 +13,11 @@ rooms with column holes, or spaces traced from walls):
   lines). Its rows are placed by dynamic programming so they line up with
   the rows of the rectangles already laid in the same space. Both grid
   directions are tried.
-* any space also gets a grid search over pitch and offset, then greedy
+* the grid of the biggest near-full rectangle of the outline is also
+  carried over the whole space ("main rectangle"), so a hall with a bay or
+  a notch keeps one pattern and only the bay gets extra heads.
+* any space also gets a grid search over pitch and offset (can be turned
+  off in the dialog unless no rectangle layout exists), then greedy
   repair of uncovered pockets (set cover), with extra heads kept on the
   existing rows / columns when that costs little coverage (both repairs
   are tried for rectangles).
@@ -96,8 +100,8 @@ class Options(object):
     # saved between runs (plain values only; ids are per project)
     SAVED = ("kind", "height_mm", "hazard", "max_spacing_mm", "max_area_m2",
              "max_wall_mm", "min_wall_mm", "min_spacing_mm",
-             "pick_mode", "skip_existing", "type_by_kind", "level_name",
-             "level_view")
+             "pick_mode", "skip_existing", "use_grid", "type_by_kind",
+             "level_name", "level_view")
 
     def __init__(self):
         self.kind = PENDENT
@@ -115,6 +119,7 @@ class Options(object):
         self.min_spacing_mm = 1830.0
         self.pick_mode = PICK_CLICK
         self.skip_existing = True
+        self.use_grid = True        # also try free grid layouts
 
     @property
     def hazard_key(self):
@@ -534,6 +539,54 @@ def _rect_splits(space, c, s):
         if rects and rects not in out:
             out.append(rects)
     return out, None
+
+
+MAIN_FULL = 0.9          # a main rectangle is at least this share inside
+MAIN_TRIES = 3           # main rectangles tried per grid direction
+
+
+def _main_rects(slabs):
+    """The largest rectangles spanned by the outline's own coordinates that
+    lie (almost) wholly inside it: [(u0, u1, v0, v1)], biggest first. Their
+    grid is carried into the rest of the space, so a big hall with a bay or
+    a notch keeps one clean pattern instead of a grid per slab."""
+    us = sorted(set([round(r[0], 4) for r in slabs] + [round(r[1], 4) for r in slabs]))
+    vs = sorted(set([round(r[2], 4) for r in slabs] + [round(r[3], 4) for r in slabs]))
+    found = []
+    for i in range(len(us)):
+        for j in range(i + 1, len(us)):
+            for k in range(len(vs)):
+                for m in range(k + 1, len(vs)):
+                    a0, a1, b0, b1 = us[i], us[j], vs[k], vs[m]
+                    area = (a1 - a0) * (b1 - b0)
+                    inside = 0.0
+                    for u0, u1, v0, v1 in slabs:
+                        du = min(a1, u1) - max(a0, u0)
+                        dv = min(b1, v1) - max(b0, v0)
+                        if du > 0 and dv > 0:
+                            inside += du * dv
+                    if inside >= MAIN_FULL * area:
+                        found.append((inside, (a0, a1, b0, b1)))
+    found.sort(key=lambda t: -t[0])
+    return [r for _, r in found[:MAIN_TRIES]]
+
+
+def _main_grids(main, ext, rl):
+    """(sx, sy, ou, ov) of the minimum-count grids of a main rectangle,
+    offsets moved back to the extent's start so _grid covers the space."""
+    u0, u1, v0, v1 = main
+    options = _rect_counts(u1 - u0, v1 - v0, rl)
+    out = []
+    for count, ny, nx in options:
+        if count > options[0][0]:
+            break
+        sx, sy = (u1 - u0) / nx, (v1 - v0) / ny
+        ou = u0 + sx / 2.0
+        ov = v0 + sy / 2.0
+        ou -= sx * math.floor((ou - ext[0]) / sx)
+        ov -= sy * math.floor((ov - ext[1]) / sy)
+        out.append((sx, sy, ou, ov))
+    return out
 
 
 def _slabs(pl, axis):
@@ -1012,7 +1065,8 @@ class _Cand(object):
                 self.added + self.moved, _rows_of(self.huv), len(self.unc))
 
 
-N_CHECKED = 8            # candidates that get the NFPA check and the fixer
+N_CHECKED = 9            # candidates that get the NFPA check and the fixer
+N_PER_FAMILY = 3         # ... of which rectangles / main rectangle get this many each
 
 
 def _fills(space, huv, hxy, samples, rl, c, s, modes=(True, False)):
@@ -1051,12 +1105,31 @@ def layout_area(space, opts):
             method = u"rectangles" if len(rects) > 1 else u"rectangle"
             for huv2, hxy2, unc, added in _fills(space, huv, hxy, samples, rl, c, s):
                 cands.append(_Cand(ang, huv2, hxy2, unc, added, method, spacing, samples))
+        # 1b) the grid of the biggest near-full rectangle, carried into the
+        #     bays and notches around it
+        if len(splits) == 1 and len(splits[0]) == 1:
+            continue
+        seen = set()
+        for main in (_main_rects(splits[0]) if splits else []):
+            for sx, sy, ou, ov in _main_grids(main, ext, rl):
+                key = (round(sx, 3), round(sy, 3), round(ou, 3), round(ov, 3))
+                if key in seen:
+                    continue
+                seen.add(key)
+                huv, hxy = _grid(space, c, s, ext, sx, sy, ou, ov, rl)
+                if not hxy:
+                    continue
+                for huv2, hxy2, unc, added in _fills(space, huv, hxy, samples, rl, c, s):
+                    cands.append(_Cand(ang, huv2, hxy2, unc, added, u"main rectangle",
+                                       (sx, sy), samples))
     # 2) grid search over pitch / offset; only grids that could beat a clean
     #    rectangle layout (fewer heads before repair) get the greedy repair
+    #    (off in the dialog: grids only when no rectangle layout exists)
     clean = [len(cd.hxy) for cd in cands if not cd.unc]
     beat = min(clean) if clean else None
     grids = []
-    for ang, c, s, ext, samples in frames:
+    for ang, c, s, ext, samples in (frames if getattr(opts, "use_grid", True) or not cands
+                                    else []):
         for sx, sy, ou, ov in _grid_trials(ext, rl):
             huv, hxy = _grid(space, c, s, ext, sx, sy, ou, ov, rl)
             if hxy and (beat is None or len(hxy) < beat):
@@ -1074,9 +1147,12 @@ def layout_area(space, opts):
     # rectangle layouts always get checked: grids with fewer heads but
     # breaches must not crowd them out
     cands.sort(key=lambda cd: (cd.gaps(rl), len(cd.hxy)))
-    rect_c = [cd for cd in cands if cd.method != u"grid"][:N_CHECKED // 2]
+    checked = []
+    for fam in (u"main rectangle", None):
+        checked += [cd for cd in cands if cd.method != u"grid" and
+                    (cd.method == u"main rectangle") == (fam is not None)][:N_PER_FAMILY]
     grid_c = [cd for cd in cands if cd.method == u"grid"]
-    checked = rect_c + grid_c[:N_CHECKED - len(rect_c)]
+    checked += grid_c[:max(0, N_CHECKED - len(checked))]
     for cd in checked:
         c, s = math.cos(cd.angle), math.sin(cd.angle)
         cd.sl = head_sl(space, cd.huv, cd.hxy, c, s, rl.smax)

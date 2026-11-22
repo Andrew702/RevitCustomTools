@@ -1,6 +1,6 @@
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Title="Distribute Sprinklers V1.2"
+        Title="Distribute Sprinklers V1.3"
         Width="560" SizeToContent="Height" MinWidth="480"
         WindowStartupLocation="CenterScreen"
         ShowInTaskbar="False" ResizeMode="NoResize"
@@ -139,6 +139,9 @@
                                  ToolTip="Opens Revit's sketch with all Draw tools (lines, arcs, pick walls). Draw the outline (a loop inside it is a hole; several regions are fine) and click Finish: the heads are laid out at once and the sketched outline is deleted when they are placed. Filled regions selected before clicking the tool are used directly."/>
                 </StackPanel>
                 <CheckBox x:Name="SkipExistingCheck" Content="Skip spaces that already have sprinklers"/>
+                <CheckBox x:Name="UseGridCheck" Margin="0,4,0,0"
+                          Content="Also try free grid layouts (may win with fewer heads, less regular)"
+                          ToolTip="Off: only rectangle layouts (each rectangle, or the main rectangle's grid carried into bays and notches). A space that is not right-angled, or traced from walls, still uses a grid."/>
                 <TextBlock Style="{StaticResource Hint}" Margin="0,6,0,0"
                            Text="A sketched region ignores rooms. Linked columns inside a space are always avoided. Every space is checked against NFPA 13 and reported OK or CHECK."/>
             </StackPanel>

@@ -299,7 +299,7 @@ def _report_grid_details(output, lay):
 
 
 def _report(output, layouts, failures, opts, symbol_label, dry_run, secs):
-    output.print_md(u"## Distribute Sprinklers V1.2{}".format(u" (dry run)" if dry_run else u""))
+    output.print_md(u"## Distribute Sprinklers V1.3{}".format(u" (dry run)" if dry_run else u""))
     output.print_md(u"{} / {} / {} mm above level **{}** / {}: max spacing {:g} mm, "
                     u"max {:g} m2 per head".format(
                         opts.kind, symbol_label, u"{:g}".format(opts.height_mm),
@@ -460,7 +460,7 @@ def run():
         _report(output, layouts, failures, opts, symbol_label, False, time.time() - t0)
         return
     if not forms.alert(_summary_text(layouts) + u"\n\nPlace them?",
-                       title=u"Distribute Sprinklers V1.2", yes=True, no=True):
+                       title=u"Distribute Sprinklers V1.3", yes=True, no=True):
         return
 
     tg = DB.TransactionGroup(doc, u"Distribute Sprinklers")
