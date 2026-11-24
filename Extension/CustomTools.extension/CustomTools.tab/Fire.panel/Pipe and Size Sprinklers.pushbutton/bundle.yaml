@@ -7,9 +7,9 @@ tooltip: >-
 
   The room is piped on an F: one stem (the room's cross main) carries the
   branch lines, every new pipe stays inside the room, and one tee joins it to
-  the main. When a branch would carry more than 8 heads on one side, the stem
-  moves between two head columns. A head off the branch lines joins the
-  nearest one on an arm-over.
+  the main. Every branch line leaves the stem on one side only, on a tee (no
+  crosses); a room that would need more than 8 heads on a branch is not
+  piped. A head off the branch lines joins the nearest one on an arm-over.
 
   1) Open the plan view of the level and set the options.
   2) Click inside the room (or select a filled region outlining it first).

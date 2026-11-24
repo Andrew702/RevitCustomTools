@@ -44,3 +44,4 @@ Andrew click-tests in Revit:
 - `script.py` edits: picked up on the next click.
 - Lib edits and new buttons: Andrew clicks pyRevit Reload (ask Andrew to save first).
 - Palette changes: restart Revit.
+- Fire tools write run logs to `logs/<tool>/` (gitignored); read the newest one with the `tool-logs` skill instead of asking Andrew to paste it.

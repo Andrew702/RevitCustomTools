@@ -20,7 +20,7 @@ METHODS = [(u"schedule", u"NFPA 13 pipe schedule, by heads fed"),
 HAZARDS = [(u"auto", u"Auto: from the heads' Distribute data (else Ordinary)"),
            (u"light", u"Light Hazard"),
            (u"oh1", u"Ordinary Hazard")]
-BRANCH_DIRS = [(u"auto", u"Auto (least pipe; centre stem only past 8 heads a side)"),
+BRANCH_DIRS = [(u"auto", u"Auto (least pipe)"),
                (u"parallel", u"Parallel to the main (stem across it)"),
                (u"across", u"Across the main (stem along it)")]
 
@@ -66,7 +66,7 @@ class Values(object):
         self.method = u"schedule"
         self.sched_hazard = u"auto"
         self.reducer_gap_mm = 150.0
-        self.debug = True             # print every step in the output window
+        self.debug = True             # write the run log file (ct_log)
 
     def to_dict(self):
         return dict((k, getattr(self, k)) for k in self.SAVED)

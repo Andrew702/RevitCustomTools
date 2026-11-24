@@ -10,8 +10,12 @@ pyRevit Pushbutton Script for Revit 2025
 - Places an IndependentTag without leader ONLY on pipes >= 1000 mm (skips short pipes)
 """
 
+from __future__ import print_function
+
 import math
 from collections import deque
+
+import ct_log
 
 import clr
 clr.AddReference("RevitAPI")
@@ -59,11 +63,17 @@ MIN_PIPE_LENGTH_FOR_TAG_FEET = MIN_PIPE_LENGTH_FOR_TAG_MM / 304.8
 # Minimum extension length of the large pipe past the Tee before placing the Reducer (~260 mm / 0.85 ft)
 MIN_LARGE_PIPE_EXTENSION_AFTER_TEE_FEET = 0.85
 
+# run log (logs/fire-pipe-sizer/), set in main(); counts for its summary
+LOG = ct_log.RunLog(u"Fire Pipe Sizer", on=False)
+STATS = {"red_ok": 0, "red_failed": [], "split_failed": []}
+
+
+def _mm(feet):
+    return feet * 304.8
+
 
 def get_id_val(element_id):
-    if hasattr(element_id, "Value"):
-        return element_id.Value
-    return element_id.IntegerValue
+    return element_id.Value          # Revit 2025: ElementId.Value (Int64)
 
 
 def is_sprinkler(el):
@@ -545,6 +555,9 @@ def execute_connected_sizing_with_pipe_extension_and_reducers(element_map, targe
 
             already_short, next_small_pipe = is_short_pipe_already_ending_at_transition(smaller_run_pipe, tee_small_run_conn)
             if already_short:
+                LOG(u"tee {}: run {:.0f}/{:.0f} mm: pipe {} already ends at a reducer: "
+                    u"set to {:.0f} mm", get_id_val(fitting.Id), _mm(diam1), _mm(diam2),
+                    smaller_id, _mm(max_run_diam))
                 target_pipe_diameters[smaller_id] = max_run_diam
                 if next_small_pipe is not None:
                     target_pipe_diameters[get_id_val(next_small_pipe.Id)] = min_run_diam
@@ -552,6 +565,12 @@ def execute_connected_sizing_with_pipe_extension_and_reducers(element_map, targe
                 ext_pipe, rem_pipe, split_pt = try_split_pipe_after_tee(
                     smaller_run_pipe, tee_small_run_conn, max_run_diam
                 )
+                LOG(u"tee {}: run {:.0f}/{:.0f} mm: split smaller pipe {} -> {}",
+                    get_id_val(fitting.Id), _mm(diam1), _mm(diam2), smaller_id,
+                    u"ext {} + rest {}".format(get_id_val(ext_pipe.Id), get_id_val(rem_pipe.Id))
+                    if ext_pipe is not None and rem_pipe is not None else u"FAILED (not split)")
+                if ext_pipe is None or rem_pipe is None:
+                    STATS["split_failed"].append(get_id_val(fitting.Id))
                 if ext_pipe is not None and rem_pipe is not None:
                     ext_id = get_id_val(ext_pipe.Id)
                     rem_id = get_id_val(rem_pipe.Id)
@@ -643,6 +662,9 @@ def execute_connected_sizing_with_pipe_extension_and_reducers(element_map, targe
             b_stub, b_rem, b_split_pt = try_split_pipe_after_tee(
                 branch_pipe, b_conn, snap["target_run_diam"]
             )
+            LOG(u"tee {}: run port refused {:.0f} mm: branch {} split for a stub -> {}",
+                get_id_val(tee.Id), _mm(snap["target_run_diam"]), get_id_val(branch_pipe.Id),
+                u"done" if b_stub is not None and b_rem is not None else u"FAILED")
             if b_stub is not None and b_rem is not None:
                 stub_id = get_id_val(b_stub.Id)
                 rem_id = get_id_val(b_rem.Id)
@@ -697,9 +719,19 @@ def execute_connected_sizing_with_pipe_extension_and_reducers(element_map, targe
         c_small = find_closest_end_connector(rem_p, sp["split_pt"])
         if c_large is not None and c_small is not None and not c_large.IsConnected and not c_small.IsConnected:
             try:
-                doc.Create.NewTransitionFitting(c_large, c_small)
-            except Exception:
-                pass
+                red = doc.Create.NewTransitionFitting(c_large, c_small)
+                STATS["red_ok"] += 1
+                LOG(u"reducer {} {:.0f}->{:.0f} mm between {} and {}",
+                    get_id_val(red.Id) if red is not None else u"-", _mm(sp["large_diam"]),
+                    _mm(sp["small_diam"]), get_id_val(ext_p.Id), get_id_val(rem_p.Id))
+            except Exception as ex:
+                STATS["red_failed"].append(get_id_val(ext_p.Id))
+                LOG(u"reducer {:.0f}->{:.0f} mm between {} and {}: FAILED: {}",
+                    _mm(sp["large_diam"]), _mm(sp["small_diam"]), get_id_val(ext_p.Id),
+                    get_id_val(rem_p.Id), ex)
+        else:
+            LOG(u"reducer between {} and {}: skipped (ends missing or already connected)",
+                get_id_val(ext_p.Id), get_id_val(rem_p.Id))
 
     doc.Regenerate()
 
@@ -808,6 +840,23 @@ def main():
         )
         return
 
+    global LOG
+    LOG = ct_log.RunLog(u"Fire Pipe Sizer", u"Fire Pipe Sizer (OH schedule)")
+    STATS["red_ok"] = 0
+    STATS["red_failed"] = []
+    STATS["split_failed"] = []
+    try:
+        _size_and_tag(selected_elements, sprinkler_total, pipe_total)
+    except Exception:
+        LOG.exc(u"main")
+        raise
+    finally:
+        LOG.close()
+
+
+def _size_and_tag(selected_elements, sprinkler_total, pipe_total):
+    LOG(u"run: doc '{}', view '{}'; selected {} element(s): {} sprinkler(s), {} pipe(s)",
+        doc.Title, active_view.Name, len(selected_elements), sprinkler_total, pipe_total)
     selected_id_set = set(get_id_val(e.Id) for e in selected_elements)
     element_map = {get_id_val(e.Id): e for e in selected_elements}
     adjacency = build_adjacency_graph(selected_elements, selected_id_set)
@@ -815,14 +864,23 @@ def main():
 
     parent_map, children_map, bfs_order = build_directed_tree(root_id, adjacency)
     cumulative_sprinklers = calculate_cumulative_sprinklers(bfs_order, children_map, element_map)
+    LOG(u"network: root {}, {} element(s) reached, {} head(s) below the root", root_id,
+        len(bfs_order), cumulative_sprinklers.get(root_id, 0))
 
     target_pipe_diameters = {}
+    sizes = []
     for eid, el in element_map.items():
         if isinstance(el, Pipe):
             count = cumulative_sprinklers.get(eid, 0)
             if count > 0:
                 raw_feet = get_ordinary_hazard_diameter_inches(count) / 12.0
                 target_pipe_diameters[eid] = snap_to_pipe_segment_size(el, raw_feet)
+                if abs(target_pipe_diameters[eid] - el.Diameter) > 1e-4:
+                    sizes.append(u"{} {}h {:.0f}->{:.0f}".format(
+                        eid, count, _mm(el.Diameter), _mm(target_pipe_diameters[eid])))
+    LOG(u"sizes: {} pipe(s) sized, {} change(s){}", len(target_pipe_diameters), len(sizes),
+        u": " + u"; ".join(sizes) if sizes else u"")
+    LOG.section(u"model")
 
     tg = TransactionGroup(doc, "Fire Pipe Schedule Sizing & Tagging")
     tg.Start()
@@ -838,14 +896,26 @@ def main():
         execute_connected_sizing_with_pipe_extension_and_reducers(element_map, target_pipe_diameters)
 
         doc.Regenerate()
-        t_size.Commit()
+        status = t_size.Commit()
+        LOG(u"sizing transaction {}", status)
 
         t_tag = Transaction(doc, "Tag Sized Fire Pipes (Skip Short Pipes)")
         t_tag.Start()
         tagged_count = tag_sized_pipes_without_leader(element_map, target_pipe_diameters)
-        t_tag.Commit()
+        status = t_tag.Commit()
+        LOG(u"tags: {} placed (pipes >= {:.0f} mm long); transaction {}", tagged_count,
+            MIN_PIPE_LENGTH_FOR_TAG_MM, status)
 
         tg.Assimilate()
+        LOG.summary(u"result", u"sized {} pipe(s) ({} changed) for {} head(s); {} tag(s)",
+                    len(target_pipe_diameters), len(sizes),
+                    cumulative_sprinklers.get(root_id, sprinkler_total), tagged_count)
+        LOG.summary(u"reducers", u"{} placed{}", STATS["red_ok"],
+                    u", {} FAILED (after pipes {})".format(
+                        len(STATS["red_failed"]), ct_log.ids(STATS["red_failed"]))
+                    if STATS["red_failed"] else u"")
+        if STATS["split_failed"]:
+            LOG.summary(u"splits FAILED", u"at tees {}", ct_log.ids(STATS["split_failed"]))
 
         TaskDialog.Show(
             "تم الانتهاء - Fire Pipe Sizer",
@@ -855,6 +925,7 @@ def main():
             + "• عدد الـ Tags الموضوعة (للمواسير الأكبر من {} مم): {}".format(int(MIN_PIPE_LENGTH_FOR_TAG_MM), tagged_count),
         )
     except Exception as ex:
+        LOG.exc(u"sizing / tagging (group rolled back)")
         tg.RollBack()
         TaskDialog.Show("خطأ - Fire Pipe Sizer", "حدث خطأ أثناء التنفيذ:\n{}".format(str(ex)))
 

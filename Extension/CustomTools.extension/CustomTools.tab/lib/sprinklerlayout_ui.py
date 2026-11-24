@@ -11,6 +11,7 @@ from pyrevit import revit, forms, script, DB, EXEC_PARAMS
 from Autodesk.Revit.UI.Selection import ObjectSnapTypes
 from Autodesk.Revit.Exceptions import OperationCanceledException
 
+import ct_log
 import sprinklerlayout_core as core
 import sprinklerlayout_space as spc
 from sprinklerlayout_dialog import SprinklerDialog
@@ -18,6 +19,8 @@ from mepalign_core import eid_int
 
 MM = core.MM
 CONFIG_SECTION = "CustomTools_DistributeSprinklers"
+TITLE = u"Distribute Sprinklers V1.3"
+LOG_TOOL = u"Distribute Sprinklers"      # logs/distribute-sprinklers/
 
 
 def _load_options():
@@ -298,7 +301,55 @@ def _report_grid_details(output, lay):
             len(outer), u", {} hole(s)".format(len(sp.holes)) if sp.holes else u"", pts))
 
 
-def _report(output, layouts, failures, opts, symbol_label, dry_run, secs):
+def _log_space(log, sp):
+    """The space as the layout saw it: enough to reproduce it offline."""
+    log(u"space '{}' from {}: {:.2f} m2, angle {:.2f} deg, notes {}", sp.label, sp.source,
+        sp.area * 0.09290304, getattr(sp, "angle", 0.0) * 57.29578,
+        u"; ".join(sp.notes) or u"-")
+    outer = getattr(sp, "outer", None)
+    if outer:
+        log(u"  outline mm: {}", u" ".join(u"{:.0f},{:.0f}".format(x / MM, y / MM)
+                                           for x, y in outer))
+        for k, h in enumerate(getattr(sp, "holes", []) or []):
+            log(u"  hole {} mm: {}", k + 1, u" ".join(u"{:.0f},{:.0f}".format(x / MM, y / MM)
+                                                     for x, y in h))
+
+
+def _log_layout(log, lay):
+    """One line per planned space (plus its candidates when the grid search
+    ran)."""
+    # TODO(human): log one compact line for this Layout (see core.Layout:
+    # heads, rows, sx/sy, sl, issues, warnings, skipped, failed, method,
+    # candidates, existing). Decide what a reviewer needs to tell a good
+    # layout from a bad one without opening Revit.
+    pass
+
+
+def _report(output, layouts, failures, opts, symbol_label, dry_run, secs, log=None):
+    if log is not None:
+        log.section(u"result")
+        for l in layouts:
+            if l.placed or l.failed:
+                log(u"'{}': placed {}{}", l.space.label, len(l.placed),
+                    u", FAILED: {}".format(l.failed) if l.failed else u"")
+        for what, why in failures:
+            log(u"not used: {}: {}", what, why)
+        planned = sum(len(l.heads) for l in layouts if not l.skipped)
+        placed = sum(len(l.placed) for l in layouts)
+        log.summary(u"result", u"{} {} heads in {} space(s){}",
+                    u"DRY RUN: would place" if dry_run else u"placed",
+                    planned if dry_run else placed, len(layouts),
+                    u", {} planned".format(planned) if not dry_run and placed != planned
+                    else u"")
+        check = [l.space.label for l in layouts if l.heads and l.issues]
+        if check:
+            log.summary(u"NFPA CHECK", u", ".join(check))
+        bad = [u"{} ({})".format(l.space.label, l.skipped or l.failed)
+               for l in layouts if l.skipped or l.failed]
+        if bad:
+            log.summary(u"skipped/failed", u"; ".join(bad[:5]))
+        if failures:
+            log.summary(u"not used", u"; ".join(u"{}: {}".format(w, y) for w, y in failures[:5]))
     output.print_md(u"## Distribute Sprinklers V1.3{}".format(u" (dry run)" if dry_run else u""))
     output.print_md(u"{} / {} / {} mm above level **{}** / {}: max spacing {:g} mm, "
                     u"max {:g} m2 per head".format(
@@ -354,6 +405,9 @@ def _report(output, layouts, failures, opts, symbol_label, dry_run, secs):
         except Exception:
             pass
     output.print_md(u"_{:.1f} s_".format(secs))
+    if log is not None:
+        log.close()
+        ct_log.print_link(output, log)
 
 
 def _layout_one(sp, opts, existing):
@@ -367,6 +421,21 @@ def _layout_one(sp, opts, existing):
 
 # --------------------------------------------------------------------------
 def run():
+    state = {}
+    try:
+        _run(state)
+    except Exception:
+        log = state.get("log")
+        if log is not None:
+            log.exc(u"run")
+        raise
+    finally:
+        log = state.get("log")
+        if log is not None:
+            log.close()          # no-op when _report already closed it
+
+
+def _run(state):
     doc = revit.doc
     uidoc = revit.uidoc
     view = doc.ActiveView
@@ -420,25 +489,40 @@ def run():
     level = doc.GetElement(opts.level_id)
     opts.level_name = spc.elem_name(level)
     z = level.ProjectElevation
-    failures = []
     if opts.pick_mode == core.PICK_SKETCH:
         if not sketched:
             sketched = _pending_sketches(doc, view, view_key, preselected)
         if not sketched:
+            # this click only opens the sketch: the run (and its log)
+            # happens when the watcher posts the button again
             _start_sketch(uidoc, doc, view, view_key, dry_run)
             return
+    log = state["log"] = ct_log.RunLog(LOG_TOOL, TITLE)
+    log(u"run: doc '{}', view '{}', dry run {}; level '{}' at {:.3f} m; type '{}'; "
+        u"{} link(s)", doc.Title, spc.elem_name(view), u"yes" if dry_run else u"no",
+        opts.level_name, z * 0.3048, symbol_label, len(links))
+    od = opts.to_dict()
+    log(u"run: options {}", u" ".join(u"{}={}".format(k, od[k]) for k in sorted(od)))
+    failures = []
+    if opts.pick_mode == core.PICK_SKETCH:
         spaces = _spaces_from_regions(sketched, z, links, failures)
     else:
         rooms = spc.rooms_on_level(links, z)
         spaces = _pick_clicks(uidoc, links, rooms, z, failures)
     if not spaces:
+        log(u"run: no space picked")
         if failures:
-            _report(output, [], failures, opts, symbol_label, dry_run, 0.0)
+            _report(output, [], failures, opts, symbol_label, dry_run, 0.0, log)
         return
+    log.section(u"spaces")
+    for sp in spaces:
+        _log_space(log, sp)
 
     t0 = time.time()
     existing = (core.existing_heads(doc, z, core.next_level_z(doc, z))
                 if opts.skip_existing else [])
+    log(u"existing heads on the level: {}", len(existing) if opts.skip_existing
+        else u"not checked")
     layouts = []
     if len(spaces) > 3:
         with forms.ProgressBar(title=u"Laying out space {value} of {max_value}",
@@ -451,16 +535,22 @@ def run():
     else:
         for sp in spaces:
             layouts.append(_layout_one(sp, opts, existing))
+    log.section(u"layout")
+    for l in layouts:
+        _log_layout(log, l)
 
     if dry_run:
-        _report(output, layouts, failures, opts, symbol_label, True, time.time() - t0)
+        _report(output, layouts, failures, opts, symbol_label, True, time.time() - t0, log)
         return
     todo = [l for l in layouts if l.heads and not l.skipped]
     if not todo:
-        _report(output, layouts, failures, opts, symbol_label, False, time.time() - t0)
+        _report(output, layouts, failures, opts, symbol_label, False, time.time() - t0, log)
         return
     if not forms.alert(_summary_text(layouts) + u"\n\nPlace them?",
                        title=u"Distribute Sprinklers V1.3", yes=True, no=True):
+        log(u"confirm: answered No")
+        log.summary(u"result", u"cancelled at the confirm ({} heads planned)",
+                    sum(len(l.heads) for l in todo))
         return
 
     tg = DB.TransactionGroup(doc, u"Distribute Sprinklers")
@@ -483,4 +573,4 @@ def run():
         if tg.HasStarted() and not tg.HasEnded():
             tg.RollBack()
         raise
-    _report(output, layouts, failures, opts, symbol_label, False, time.time() - t0)
+    _report(output, layouts, failures, opts, symbol_label, False, time.time() - t0, log)

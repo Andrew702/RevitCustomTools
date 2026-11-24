@@ -9,16 +9,15 @@ crosses its wall (and the room the main runs in).
 Frame: the main A -> B; s along it, t across it; the room lies on one side
 (side = +1 / -1), d = side * t is the depth into the room.
 
+Every branch line leaves the stem on ONE side only, on a tee (an elbow at
+the stem's end): no crosses, no branch fed from its middle. A layout that
+would put more than 8 heads on a branch (NFPA 13 pipe schedule) is refused.
+
 Candidates (the cheapest feasible one is kept):
   side    stem ACROSS the main (along n), between a side wall and the
           nearest head column; branch lines parallel to the main, all on
           one side of the stem; the last one on an elbow (an F). The feed is
           the stem itself, one straight pipe from the main's tee.
-  centre  as side, but the stem runs between two head columns and the
-          branch lines go both ways (crosses on the stem, a tee on the last
-          branch): for rooms where one side would need more than 8 heads
-          per branch (NFPA 13 pipe schedule). Needs crosses in the pipe
-          type's routing preferences.
   along   stem ALONG the main, between the wall facing the main and the
           first head row; branch lines across the main, away from it; the
           feed comes from the main's tee and joins the stem's end on an
@@ -51,14 +50,12 @@ MARGIN = 3000 * MM          # the planning stem runs this far past the last head
 HANGER_ARM = 610 * MM       # NFPA 13: unsupported arm-over to a head, steel
 
 KIND_SIDE = u"side"
-KIND_CENTRE = u"centre"
 KIND_ALONG = u"along"
 KIND_TEXT = {KIND_SIDE: u"F, stem across the main, branches on one side",
-             KIND_CENTRE: u"F, centre stem across the main, branches both ways",
              KIND_ALONG: u"F, stem along the main, branches away from it"}
 
 BRANCH_AUTO = u"auto"
-BRANCH_PARALLEL = u"parallel"   # branch lines parallel to the main (side, centre)
+BRANCH_PARALLEL = u"parallel"   # branch lines parallel to the main (side)
 BRANCH_ACROSS = u"across"       # branch lines across the main (along)
 BRANCH_DIRS = [BRANCH_AUTO, BRANCH_PARALLEL, BRANCH_ACROSS]
 
@@ -112,13 +109,18 @@ class Room(object):
 
 
 class RoomOpts(object):
-    def __init__(self, pipe_opts, stem_dia, drop_dia, cross_ok=True, tap=False,
-                 max_ext=0.0, branch_dir=BRANCH_AUTO):
+    def __init__(self, pipe_opts, stem_dia, drop_dia, tap=False,
+                 max_ext=0.0, branch_dir=BRANCH_AUTO, size_for=None, red_gap=0.0):
         self.pipe = pipe_opts          # sprinklerpipe_core.Opts
         self.stem_dia = stem_dia
         self.drop_dia = drop_dia
-        self.cross_ok = cross_ok       # the new pipes' type has crosses
-        self.tap = tap                 # ... makes taps
+        # size_for(n): pipe diameter (ft) feeding n heads (the schedule);
+        # spaces the tees so a reducer fits between any two. None: no
+        # reducers will be placed (no sizing / reducer distance 0), so the
+        # tees only keep the fitting clearances
+        self.size_for = size_for
+        self.red_gap = red_gap         # dialog's clear pipe before a reducer (ft)
+        self.tap = tap                # ... makes taps
         self.max_ext = max_ext         # main extension allowed at a free end
         self.branch_dir = branch_dir
 
@@ -140,8 +142,7 @@ class Cand(object):
         self.ext_a = self.ext_b = 0.0   # main extensions
         self.problem = None
         self.length = 0.0            # new pipe, ft
-        self.over8 = 0               # branch sides with more than 8 heads
-        self.max_side = 0            # most heads on one side of a branch
+        self.max_side = 0            # most heads on a branch line
         self.long_arms = []          # (head, arm length ft) needing a hanger
         self.notes = []
 
@@ -150,11 +151,8 @@ class Cand(object):
         return self.plan.piped_heads if self.plan is not None else 0
 
     def key(self):
-        # a one-sided F unless it needs more than 8 heads a side (then the
-        # centre stem); then the least pipe
-        centre = self.kind == KIND_CENTRE
-        return (-self.piped, self.over8, 1 if centre else 0,
-                self.max_side if centre else 0, round(self.length, 2))
+        # the most heads piped, then the least pipe
+        return (-self.piped, round(self.length, 2))
 
     def stem_end(self):
         return (self.stem_a[0] + self.stem_dir[0] * self.stem_len,
@@ -213,24 +211,6 @@ def _angle_off(a, b):
     """Difference of two directions modulo 90 deg, in degrees (0-45)."""
     d = abs(math.degrees(a) - math.degrees(b)) % 90.0
     return min(d, 90.0 - d)
-
-
-def _clusters(values, tol):
-    """[(median, [indices])] of sorted values; a cluster spans <= tol."""
-    order = sorted(range(len(values)), key=lambda i: values[i])
-    groups = []
-    for i in order:
-        if groups and values[i] - values[groups[-1][0]] <= tol:
-            groups[-1].append(i)
-        else:
-            groups.append([i])
-    out = []
-    for g in groups:
-        vs = sorted(values[i] for i in g)
-        m = len(vs) // 2
-        med = vs[m] if len(vs) % 2 else (vs[m - 1] + vs[m]) / 2.0
-        out.append((med, g))
-    return out
 
 
 def _ray(room, x, y, dx, dy):
@@ -357,13 +337,14 @@ def plan_room(heads, main, zb, room, ro, log=None):
         return rp
     side = 1 if pos else -1
     rp.side = side
-    log(u"plan: {} free head(s); main {} -> {}, length {:.0f} mm; room on the {} "
-        u"side, t {:.0f}..{:.0f} mm", len(heads), xy_text(main.a), xy_text(main.b),
-        _mm(L), u"left" if side > 0 else u"right", _mm(min(ts)), _mm(max(ts)))
+    off = 0.0
     if len(heads) >= 2:
         off = _angle_off(head_grid_angle([(h.x, h.y) for h in heads]),
                          math.atan2(u[1], u[0]))
-        log(u"plan: head grid vs main {:.2f} deg (limit {:g})", off, GRID_TOL_DEG)
+    log(u"plan: {} free heads; main {:.0f} mm long; room on its {} side; head grid "
+        u"{:.2f} deg off the main (limit {:g})", len(heads), _mm(L),
+        u"left" if side > 0 else u"right", off, GRID_TOL_DEG)
+    if len(heads) >= 2:
         if off > GRID_TOL_DEG:
             rp.error = (u"the heads' grid is turned {:.1f} deg to the main: pick a "
                         u"main square to the room's head grid".format(off))
@@ -377,18 +358,22 @@ def plan_room(heads, main, zb, room, ro, log=None):
     hd = [side * t for t in ts]
     clear_head = po.min_straight + ro.stem_dia / 2.0 + ro.drop_dia + 5 * MM
     stem_clear = max(WALL_CLEAR, ro.stem_dia / 2.0 + 50 * MM)
-    stem_tee = po.min_straight + ro.stem_dia        # plan_rows' main clearance
+    reducers = ro.size_for is not None
+    stem_tee = max(po.min_straight + ro.stem_dia,   # plan_rows' main clearance
+                   core.tee_spacing(ro.stem_dia) if reducers else 0.0)
     main_clear = po.min_straight + main.dia
     dvec = (n[0] * side, n[1] * side)                # into the room
     cands = []
-    log(u"plan: heads s {:.0f}..{:.0f} mm, depth {:.0f}..{:.0f} mm from the main",
-        _mm(min(hs)), _mm(max(hs)), _mm(min(hd)), _mm(max(hd)))
-    log(u"plan: clearances (mm): head-stem {:.0f}, stem-wall {:.0f}, stem tee {:.0f}, "
-        u"main tee {:.0f}; stem {:.0f} mm, drops {:.0f} mm, crosses {}, taps {}, "
-        u"main extension up to {:.0f} mm, branch lines {}",
-        _mm(clear_head), _mm(stem_clear), _mm(stem_tee), _mm(main_clear),
-        _mm(ro.stem_dia), _mm(ro.drop_dia), ro.cross_ok, ro.tap, _mm(ro.max_ext),
-        ro.branch_dir)
+    log(u"plan: heads s {:.0f}..{:.0f}, depth {:.0f}..{:.0f} mm; stem {:.0f}, drops {:.0f} mm, "
+        u"taps {}, main ext <= {:.0f} mm, branch lines {}",
+        _mm(min(hs)), _mm(max(hs)), _mm(min(hd)), _mm(max(hd)), _mm(ro.stem_dia),
+        _mm(ro.drop_dia), ro.tap, _mm(ro.max_ext), ro.branch_dir)
+    log(u"plan: clear mm: head-stem {:.0f}, stem-wall {:.0f}, main tee {:.0f}; tee spacing "
+        u"stem {:.0f}, branch of 2/3/5/8 heads {}", _mm(clear_head), _mm(stem_clear),
+        _mm(main_clear), _mm(stem_tee), u"/".join(
+            u"{:.0f}".format(_mm(core.tee_spacing(ro.size_for(k)))) for k in (2, 3, 5, 8))
+        + u" (+{:.0f} preferred on arm-over tees)".format(_mm(ro.red_gap))
+        if reducers else u"fitting clearance only (no reducers)")
 
     if ro.branch_dir in (BRANCH_AUTO, BRANCH_PARALLEL):
         # stem across the main, at s_stem, from the main into the room
@@ -416,22 +401,6 @@ def plan_room(heads, main, zb, room, ro, log=None):
             c.stem_a = host(c.s_f, 0.0)
             c.stem_dir = dvec
             cands.append(c)
-        if ro.cross_ok:
-            cols = _clusters(hs, po.row_tol)
-            log(u"plan: {} head column(s) at s {} mm", len(cols),
-                u", ".join(u"{:.0f}".format(_mm(m)) for m, g in cols))
-            for k in range(len(cols) - 1):
-                left = max(hs[i] for i in cols[k][1])
-                right = min(hs[i] for i in cols[k + 1][1])
-                if right - left < 2 * clear_head:
-                    log(u"plan: centre gap {}-{} is {:.0f} mm, under {:.0f}: not tried",
-                        k + 1, k + 2, _mm(right - left), _mm(2 * clear_head))
-                    continue
-                c = Cand(KIND_CENTRE, u"centre, between columns {} and {}".format(k + 1, k + 2))
-                c.s_f = (left + right) / 2.0
-                c.stem_a = host(c.s_f, 0.0)
-                c.stem_dir = dvec
-                cands.append(c)
 
     if ro.branch_dir in (BRANCH_AUTO, BRANCH_ACROSS):
         # stem along the main at depth d_stem; the feed joins its end
@@ -482,15 +451,17 @@ def plan_room(heads, main, zb, room, ro, log=None):
         return rp
     ok.sort(key=lambda c: c.key())
     rp.best = ok[0]
-    log(u"plan: chosen [{}] (key {})", rp.best.label, rp.best.key())
+    log(u"plan: chosen [{}]", rp.best.label)
     return rp
 
 
 def _head_text(h):
-    out = u"{}".format(h.id)
+    """'17854980@-1069 L-arm -2050': head id @ its tee's t on the branch
+    (mm), then its arm-over / snap."""
+    out = u"{}@{:.0f}".format(h.id, _mm(_node(h)))
     if h.arm:
-        out += u" arm {:.0f}".format(_mm(h.ds))
-    if h.move:
+        out += u" {}arm {:.0f}".format(u"L-" if h.lt is not None else u"", _mm(h.ds))
+    if abs(h.move) >= 0.5 * MM:
         out += u" move {:.0f}".format(_mm(h.move))
     return out
 
@@ -500,44 +471,62 @@ def log_cand(log, c):
     if c.problem:
         log(u"cand [{}]: REJECTED: {}", c.label, c.problem)
         return
-    log(u"cand [{}]: tee at s {:.0f} mm, stem from {} dir ({:.3f}, {:.3f}), stem "
-        u"{:.0f} mm, feed {:.0f} mm, piped {}, over8 {}, max/side {}, pipe {:.2f} m, "
-        u"main ext {:.0f}/{:.0f} mm, key {}", c.label, _mm(c.s_f), xy_text(c.stem_a),
-        c.stem_dir[0], c.stem_dir[1], _mm(c.stem_len), _mm(c.feed), c.piped, c.over8,
-        c.max_side, c.length * 0.3048, _mm(c.ext_a), _mm(c.ext_b), c.key())
+    log(u"cand [{}]: main tee at s {:.0f} mm, stem {:.0f} mm, feed {:.0f} mm, piped {}, "
+        u"max/branch {}, pipe {:.2f} m{}", c.label, _mm(c.s_f), _mm(c.stem_len),
+        _mm(c.feed), c.piped, c.max_side, c.length * 0.3048,
+        u", main ext {:.0f}/{:.0f} mm".format(_mm(c.ext_a), _mm(c.ext_b))
+        if c.ext_a or c.ext_b else u"")
     if c.plan is None:
         return
     for k, r in enumerate(c.plan.rows):
-        log(u"  row {}: s {:.0f} mm, {} head(s) [{}], centre {}, t {:.0f}..{:.0f} mm, "
-            u"problem {}, warnings {}", k + 1, _mm(r.s), len(r.heads),
-            u", ".join(_head_text(h) for h in r.heads), r.centre, _mm(r.t_start),
-            _mm(r.t_end), r.problem or u"-", u"; ".join(r.warnings) or u"-")
+        log(u"  row {} s {:.0f}: {}{}{}{}", k + 1, _mm(r.s),
+            u", ".join(_head_text(h) for h in r.heads) or u"no heads",
+            u" CENTRE-FED" if r.centre else u"",
+            u" | PROBLEM: {}".format(r.problem) if r.problem else u"",
+            u" | " + u"; ".join(r.warnings) if r.warnings else u"")
     for h, why in c.plan.all_skipped():
         log(u"  skipped head {}: {}", h.id, why)
 
 
-def _l_arm(r, h, sgn, reach, nodes, path_ok, clear):
+def _far(t, nodes, gap, clear):
+    """t keeps `gap` from every head tee and `clear` from the stem junction
+    (t = 0): the pipe from the stem to the first tee carries the whole
+    branch, so no reducer goes there."""
+    return all(abs(t - n) >= (clear if n == 0.0 else gap) - 1e-9 for n in nodes)
+
+
+def _gaps(gap, pref):
+    """Node spacings to try: the preferred one (room for the reducer at the
+    dialog's distance) first, then the bare minimum."""
+    return [pref, gap] if pref and pref > gap + 1e-9 else [gap]
+
+
+def _l_arm(r, h, sgn, reach, nodes, path_ok, clear, gap=None, pref=None):
     """t on the branch for an L-shaped arm-over to h (along the stem from
     the branch to the head's line, then across to the head), or None. The
-    branch may be extended up to it; every piece stays in the room and
-    every node keeps `clear` from the others."""
+    branch may be extended up to it; every piece stays in the room, each
+    leg is at least `clear` long and every node keeps `pref` from the
+    others when it can, else `gap` (default clear)."""
+    gap = max(gap or clear, clear)
     if abs(h.s - r.s) < clear:
         return None
-    t = abs(h.t) - clear
-    while t >= clear - 1e-9:
-        tc = t * sgn
-        if (all(abs(tc - n) >= clear - 1e-9 for n in nodes)
-                and (t <= reach or path_ok(r.s, reach * sgn, r.s, tc))
-                and path_ok(r.s, tc, h.s, tc) and path_ok(h.s, tc, h.s, h.t)):
-            return tc
-        t -= 25 * MM
+    for g in _gaps(gap, pref):
+        t = abs(h.t) - clear
+        while t >= clear - 1e-9:
+            tc = t * sgn
+            if (_far(tc, nodes, g, clear)
+                    and (t <= reach or path_ok(r.s, reach * sgn, r.s, tc))
+                    and path_ok(r.s, tc, h.s, tc) and path_ok(h.s, tc, h.s, h.t)):
+                return tc
+            t -= 25 * MM
     return None
 
 
-def fit_row_in_room(r, path_ok, clear):
+def fit_row_in_room(r, path_ok, clear, gap=None, pref=None):
     """Keep the heads of row r whose branch (and arm-over) stays in the
-    room; each other head gets an L-shaped arm-over if one fits, else it is
-    listed in r.skipped. Updates r.heads, t_start / t_end, centre."""
+    room; each other head gets an L-shaped arm-over if one fits (its tee
+    `pref` from the others when it can, else `gap`), else it is listed in
+    r.skipped. Updates r.heads, t_start / t_end, centre."""
     keep, pulled = [], []
     for sgn in (-1, 1):
         reach = 0.0
@@ -555,7 +544,7 @@ def fit_row_in_room(r, path_ok, clear):
     nodes = [0.0] + [h.t for h in keep]
     for h, sgn in pulled:
         reach = max([abs(n) for n in nodes if n * sgn > 0] + [0.0])
-        tc = _l_arm(r, h, sgn, reach, nodes, path_ok, clear)
+        tc = _l_arm(r, h, sgn, reach, nodes, path_ok, clear, gap, pref)
         if tc is None:
             r.skipped.append((h, u"its branch line would leave the room, and no "
                                  u"L-shaped arm-over fits"))
@@ -584,10 +573,21 @@ def _row_extent(r):
     r.t_end = max(max(ts), 0.0)
 
 
-def merge_lone_rows(plan, path_ok, clear, max_arm):
+def _spaced(nodes, gap, clear=0.0):
+    """True when the head tees (t on a branch, t = 0 is the stem junction)
+    are all at least gap apart (clear from the stem junction)."""
+    ns = sorted(nodes)
+    return all(ns[i + 1] - ns[i] >= (clear if 0.0 in (ns[i], ns[i + 1]) else gap) - 1e-9
+               for i in range(len(ns) - 1))
+
+
+def merge_lone_rows(plan, path_ok, clear, max_arm, gap_for=None, pref_for=None):
     """A head alone on its own branch joins the nearest branch line of 2+
     heads instead (a straight arm-over, else an L-shaped one) when that fits
-    in the room; its own branch is then dropped."""
+    in the room; its own branch is then dropped. gap_for(n): least distance
+    between the tees of a branch line of n heads (default clear);
+    pref_for(n): the distance tried first (room for the reducer at the
+    dialog's distance)."""
     big = [r for r in plan.ok_rows if len(r.heads) >= 2]
     for r in [r for r in plan.ok_rows if len(r.heads) == 1]:
         h = r.heads[0]
@@ -597,16 +597,29 @@ def merge_lone_rows(plan, path_ok, clear, max_arm):
                 break
             if abs(b.s - h.s) < clear:
                 continue
+            if len(b.heads) >= MAX_PER_SIDE:
+                continue        # one more head would break the 8-a-branch limit
+            gap = max(clear, gap_for(len(b.heads) + 1)) if gap_for else clear
             nodes = [0.0] + [_node(x) for x in b.heads]
+            if not _spaced(nodes, gap, clear):
+                continue        # one more head would make its pipe too big for its tees
             reach = max([abs(n) for n in nodes if n * sgn > 0] + [0.0])
-            tc = None
-            straight = (all(abs(h.t - n) >= clear - 1e-9 for n in nodes)
-                        and (abs(h.t) <= reach or path_ok(b.s, reach * sgn, b.s, h.t))
-                        and path_ok(b.s, h.t, h.s, h.t))
-            if not straight:
-                tc = _l_arm(b, h, sgn, reach, nodes, path_ok, clear)
-                if tc is None:
-                    continue
+            pref = pref_for(len(b.heads) + 1) if pref_for else None
+            path_straight = ((abs(h.t) <= reach or path_ok(b.s, reach * sgn, b.s, h.t))
+                             and path_ok(b.s, h.t, h.s, h.t))
+            # straight with the preferred spacing, an L with it, then the
+            # same two at the bare minimum
+            found, tc = False, None
+            for g in _gaps(gap, pref):
+                if path_straight and _far(h.t, nodes, g, clear):
+                    found, tc = True, None
+                    break
+                tc = _l_arm(b, h, sgn, reach, nodes, path_ok, clear, g)
+                if tc is not None:
+                    found = True
+                    break
+            if not found:
+                continue
             h.arm, h.move, h.lt = True, 0.0, tc
             h.ds = h.s - b.s
             b.heads.append(h)
@@ -635,16 +648,31 @@ def _plan_cand(c, heads, main, zb, room, ro, host, stem_clear, main_clear):
     def path_ok(s0, t0, s1, t1):
         return _inside_path(room, P(s0, t0), P(s1, t1), WALL_CLEAR)
 
+    def gap_for(n):
+        # tees on a branch of n heads: room for a reducer between any two
+        # (0 when no reducers are placed: the fitting clearance rules)
+        return core.tee_spacing(ro.size_for(n)) if ro.size_for is not None else 0.0
+
+    def pref_for(n):
+        # ... with the dialog's clear pipe before the reducer, where a tee
+        # can still move (arm-overs)
+        return gap_for(n) + ro.red_gap if ro.size_for is not None else 0.0
+
     hs = [copy.copy(h) for h in heads]
     # the stem starts at the main's tee (on its centreline) or at an elbow:
     # the first branch tee keeps clear of that fitting's body
     start = 0.0
     if c.kind != KIND_ALONG and abs(zb - main.zm) <= core.LEVEL_EPS:
         start = main.dia / 2.0
+    # cross_ok=True only so plan_rows keeps a two-sided row as is; the
+    # one-sided check below then rejects the whole candidate
     plan = core.plan_rows(sa, b, zb, hs, zb, po, main_dia=ro.stem_dia,
-                          drop_dia=ro.drop_dia, main_tap=ro.tap, cross_ok=ro.cross_ok,
+                          drop_dia=ro.drop_dia, main_tap=ro.tap, cross_ok=True,
                           free_a=False, free_b=True, max_ext=0.0, blocked=[start],
-                          path_ok=path_ok)
+                          path_ok=path_ok,
+                          main_spacing=(core.tee_spacing(ro.stem_dia)
+                                        if ro.size_for is not None else 0.0),
+                          node_clear=gap_for)
     c.plan = plan
     if plan.error:
         c.problem = plan.error
@@ -654,11 +682,24 @@ def _plan_cand(c, heads, main, zb, room, ro, host, stem_clear, main_clear):
     # arm-over, the rest of the row is kept
     branch_clear = po.min_straight + ro.drop_dia
     for r in plan.ok_rows:
-        fit_row_in_room(r, path_ok, branch_clear)
-    merge_lone_rows(plan, path_ok, branch_clear, po.max_arm)
+        fit_row_in_room(r, path_ok, branch_clear, gap_for(len(r.heads)),
+                        pref_for(len(r.heads)))
+    merge_lone_rows(plan, path_ok, branch_clear, po.max_arm, gap_for, pref_for)
     rows = plan.ok_rows
     if not rows:
         c.problem = u"no branch line fits in the room"
+        return
+    # one-sided branches only: every branch line is collected from its end
+    # (a tee on the stem, an elbow at its end), never from its middle
+    centre = [r for r in rows if r.centre]
+    if centre:
+        c.problem = (u"{} branch line(s) would have heads on both sides of the stem "
+                     u"(only one-sided branches on tees are allowed)".format(len(centre)))
+        return
+    c.max_side = max(len(r.heads) for r in rows)
+    if c.max_side > MAX_PER_SIDE:
+        c.problem = (u"a branch line would carry {} heads (NFPA 13 pipe schedule "
+                     u"allows {})".format(c.max_side, MAX_PER_SIDE))
         return
     c.stem_len = max(r.s for r in rows)
     # the stem / feed path from the main
@@ -680,11 +721,6 @@ def _plan_cand(c, heads, main, zb, room, ro, host, stem_clear, main_clear):
                 c.length += arm
                 if arm > HANGER_ARM:
                     c.long_arms.append((h, arm))
-        for sgn in (-1, 1):
-            k = sum(1 for h in r.heads if h.t * sgn > 0)
-            c.max_side = max(c.max_side, k)
-            if k > MAX_PER_SIDE:
-                c.over8 += 1
     if c.ext_a or c.ext_b:
         c.notes.append(u"main extended {:.0f} mm".format(_mm(c.ext_a + c.ext_b)))
 
@@ -733,10 +769,7 @@ def build_stem(doc, main_ctx, cand, type_id, level, zb, stem_dia, collector_fact
     bt = Built()
     bt.p_main = p_main
     ids = bt.new_ids
-    log(u"stem: tee on the main at {} z {:.0f} mm; stem {} -> {} at z {:.0f} mm, "
-        u"{:.0f} mm dia; kind {}; main makes taps {}", xy_text((mx, my)), _mm(zm),
-        xy_text((sx, sy)), xy_text((ex, ey)), _mm(zb), _mm(stem_dia), cand.kind,
-        main_ctx.main_tap)
+    made = []
     collector = collector_factory()
     t = start_transaction(doc, u"Pipe & Size: room stem", collector)
     step = u"start"
@@ -745,39 +778,44 @@ def build_stem(doc, main_ctx, cand, type_id, level, zb, stem_dia, collector_fact
         if abs(zb - zm) > core.LEVEL_EPS:
             step = u"riser pipe"
             bt.riser = _pipe(doc, sys_id, type_id, level, p_main, h0, stem_dia, ids)
-            log(u"stem: riser {} ({:.0f} mm high)", eid_int(bt.riser.Id), _mm(abs(zb - zm)))
+            made.append(u"riser {} ({:.0f} mm)".format(eid_int(bt.riser.Id), _mm(abs(zb - zm))))
         if cand.kind == KIND_ALONG:
             step = u"feed pipe"
             bt.feed = _pipe(doc, sys_id, type_id, level, h0, s0, stem_dia, ids)
             step = u"stem pipe"
             bt.stem = _pipe(doc, sys_id, type_id, level, s0, s1, stem_dia, ids)
-            log(u"stem: feed {}, stem {}", eid_int(bt.feed.Id), eid_int(bt.stem.Id))
+            made.append(u"feed {}".format(eid_int(bt.feed.Id)))
         else:
             step = u"stem pipe"
             bt.stem = _pipe(doc, sys_id, type_id, level, h0, s1, stem_dia, ids)
-            log(u"stem: stem {} (the feed is the stem)", eid_int(bt.stem.Id))
+        made.append(u"stem {}".format(eid_int(bt.stem.Id)))
         doc.Regenerate()
         first = bt.riser or bt.feed or bt.stem
         step = u"tee / tap on the main"
         fit = core._junction(doc, main_ctx.main_run, p_main, core._conn_at(first, p_main),
                              main_ctx.main_tap)
         bt.tee = fit
-        log(u"stem: {} {} on the main", u"tap" if main_ctx.main_tap else u"tee",
-            eid_int(fit.Id) if fit is not None else u"(none returned)")
+        made.append(u"{} {} on the main".format(u"tap" if main_ctx.main_tap else u"tee",
+                                                eid_int(fit.Id) if fit is not None else u"-"))
         if bt.riser is not None:
             step = u"elbow riser to horizontal"
             nxt = bt.feed or bt.stem
             el = doc.Create.NewElbowFitting(core._conn_at(bt.riser, h0), core._conn_at(nxt, h0))
-            log(u"stem: elbow {} on the riser top", eid_int(el.Id))
+            made.append(u"riser elbow {}".format(eid_int(el.Id)))
         if bt.feed is not None:
             step = u"elbow feed to stem"
             el = doc.Create.NewElbowFitting(core._conn_at(bt.feed, s0), core._conn_at(bt.stem, s0))
-            log(u"stem: elbow {} from the feed to the stem", eid_int(el.Id))
+            made.append(u"feed elbow {}".format(eid_int(el.Id)))
         doc.Regenerate()
         step = u"commit"
         status = t.Commit()
-        log(u"stem: transaction {}; Revit errors: {}; warnings: {}", status,
-            u" | ".join(collector.errors) or u"-", u" | ".join(collector.warnings) or u"-")
+        log(u"stem: {} {} -> {} m at z {:.3f} m, {:.0f} mm: {}; {}", cand.kind,
+            xy_text((sx, sy)), xy_text((ex, ey)), zb * 0.3048, _mm(stem_dia),
+            u", ".join(made), status)
+        if collector.errors or collector.warnings:
+            log(u"stem: Revit errors: {}; warnings: {}",
+                u" | ".join(core._uniq(collector.errors)) or u"-",
+                u" | ".join(core._uniq(collector.warnings)) or u"-")
         if status != DB.TransactionStatus.Committed:
             return None, u"; ".join(collector.errors[:2]) or u"rolled back"
         return bt, None

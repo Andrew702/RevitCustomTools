@@ -149,7 +149,7 @@
                               ToolTip="Auto: the hazard most heads carry from Distribute Sprinklers (Ordinary Hazard when they carry none). Extra Hazard is refused: NFPA 13 does not allow the pipe schedule for new EH systems."/>
                     <TextBlock x:Name="GapLabel" Grid.Row="2" Style="{StaticResource Label}" Text="Reducer distance from tees / fittings (mm)"/>
                     <TextBox x:Name="GapBox" Grid.Row="2" Grid.Column="1" Width="80" HorizontalAlignment="Left"
-                             ToolTip="Where the pipe size drops at a tee, the tee keeps the larger size through its run and a reducer sits about this far along the smaller pipe (a short pipe of the larger size between). Needs a Transition in the pipe type's routing preferences. 0 = no reducers: the size changes inside reducing tees."/>
+                             ToolTip="Where the pipe size drops at a tee, the tee keeps the larger size through its run and a reducer sits about this far along the smaller pipe (a short pipe of the larger size between). Where the pipe is too short, the reducer moves closer, down to right after the tee; the tees are planned far enough apart for that. Needs a Transition in the pipe type's routing preferences. 0 = no reducers: the size changes inside reducing tees."/>
                 </Grid>
                 <TextBlock x:Name="ScheduleHint" Style="{StaticResource Hint}" Margin="0,2,0,0"
                            Text="Steel, by heads fed. Light: 25 mm 2, 32 mm 3, 40 mm 5, 50 mm 10, 65 mm 30, 80 mm 60, 90 mm 100. Ordinary: 25 mm 2, 32 mm 3, 40 mm 5, 50 mm 10, 65 mm 20, 80 mm 40, 90 mm 65, 100 mm 100. Only the room's new pipes are resized, never the main. NFPA 13 allows the schedule for new systems up to 465 m2, or larger with 3.4 bar residual at the highest head."/>
@@ -157,8 +157,8 @@
         </Border>
 
         <CheckBox x:Name="DebugCheck" Margin="2,0,2,8"
-                  Content="Debug log: print every step in the output window"
-                  ToolTip="Inputs, the room, the heads, every stem position tried, each pipe and fitting Revit makes (with element ids, Revit's messages and Python tracebacks), sizing per pipe and reducer moves. Untick to keep the report short."/>
+                  Content="Write a debug log file (linked at the end of the report)"
+                  ToolTip="A compact log of the run in the repo's logs\pipe-size-sprinklers folder (last 30 runs kept): inputs, the room, the heads, every stem position tried, each pipe and fitting Revit makes, Revit's messages, tracebacks, sizing changes and reducers."/>
         <TextBlock Style="{StaticResource Hint}" Margin="2,0,2,8"
                    Text="First-pass design. To be reviewed and sealed by a licensed fire protection engineer and accepted by the AHJ."/>
         <DockPanel>
