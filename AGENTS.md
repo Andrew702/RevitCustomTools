@@ -45,3 +45,4 @@ Andrew click-tests in Revit:
 - Lib edits and new buttons: Andrew clicks pyRevit Reload (ask Andrew to save first).
 - Palette changes: restart Revit.
 - Fire tools write run logs to `logs/<tool>/` (gitignored); read the newest one with the `tool-logs` skill instead of asking Andrew to paste it.
+- Repo is local only (no GitHub remote): never create pull requests or push; stop at a local commit when Andrew asks for one.
