@@ -1,6 +1,7 @@
 ---
 name: ship-tool
 description: Finalize CustomTools changes - Revit-specific review, bundle/icon/palette checks, then a git commit. Use when the user says the tool is done, or asks to commit/ship.
+disable-model-invocation: true
 ---
 
 # Ship tool

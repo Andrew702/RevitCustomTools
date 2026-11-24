@@ -1,6 +1,6 @@
 ---
 name: fire-sprinkler-design
-description: Automated NFPA 13 fire sprinkler design for buildings, including high-rise towers. Takes architectural plans (DXF, IFC or a JSON room list), lays out sprinklers to NFPA 13 spacing and coverage rules, routes branch lines and mains around lift shafts, runs Hazen-Williams hydraulic calculations over every candidate remote design area, and optimizes pipe sizes for least installed cost (greedy marginal analysis + downsizing + genetic algorithm). At building level it trades pipe cost against fire pump, pressure zones and PRVs (NFPA 14 standpipes, NFPA 20 pumps). Use when a mechanical/fire engineer asks to design, lay out, distribute or size fire sprinklers, sprinkler pipes, fire-fighting piping, risers, fire pumps or standpipes, or asks for a sprinkler hydraulic calculation or remote-area calc.
+description: NFPA 13 sprinkler design from DXF/IFC/JSON plans - layout, branch/main routing, Hazen-Williams hydraulics over remote areas, least-cost pipe sizing, and building-level pump/zone/PRV trade-offs (NFPA 14, 20). Use when asked to design, lay out or size sprinklers, fire-fighting piping, risers, fire pumps or standpipes, or for a sprinkler hydraulic / remote-area calc.
 ---
 
 # Fire sprinkler design (NFPA 13 / 14 / 20)

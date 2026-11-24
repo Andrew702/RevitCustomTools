@@ -49,7 +49,7 @@ Fill in `spec-template.md` in chat (concise; tables over prose). It must contain
 Then **stop and ask the user to approve or correct it.** Code starts only after a clear yes. If the user changes scope later, update the spec first.
 
 ## Phase 4: Design
-- API members: confirm every one you aren't sure of with the `revit-api-check` skill. Pattern code is in `mep-api.md`.
+- API members: confirm every one you aren't sure of with the `revit-api-reference` skill. Pattern code is in `mep-api.md`.
 - Structure (from `AGENTS.md`): thin `script.py`; logic in `lib/<tool>_core.py` (pure planning + model changes) and `lib/<tool>_ui.py` (picking, dialogs, report). Scaffold a new button with the `new-pyrevit-tool` skill.
 - **Plan, then apply.** Read everything first into plain Python data (ids, points, sizes); decide every change in a plan; only then open transactions and apply. The dry run (Shift+Click) prints the plan and stops. This also keeps reads out of transactions, which is faster.
 - Pick the algorithm against `performance.md` budgets before writing it. No O(n²) loops over elements above a few hundred.

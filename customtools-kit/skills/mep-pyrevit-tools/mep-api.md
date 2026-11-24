@@ -74,7 +74,7 @@ def neighbours(c):
 ## Elevations, levels and slope
 - `mep_curve.ReferenceLevel` (get/set) and `BIP.RBS_START_LEVEL_PARAM`.
 - `BIP.RBS_OFFSET_PARAM` is **Middle Elevation** (from the reference level) in 2025. `BIP.RBS_START_OFFSET_PARAM` / `RBS_END_OFFSET_PARAM` are the end elevations.
-- Top/bottom elevations (`RBS_PIPE_TOP_ELEVATION`, `RBS_PIPE_BOTTOM_ELEVATION`, duct equivalents) depend on size and insulation; confirm the exact BIP name with `revit-api-check` before use.
+- Top/bottom elevations (`RBS_PIPE_TOP_ELEVATION`, `RBS_PIPE_BOTTOM_ELEVATION`, duct equivalents) depend on size and insulation; confirm the exact BIP name with `revit-api-reference` before use.
 - Slope: `BIP.RBS_PIPE_SLOPE`. Changing Middle Elevation keeps the slope; editing one end offset changes it (edge case G2). Vertical elements have different start/end elevations by definition (G1): handle them explicitly.
 - Robust alternative to parameter edits: move with `DB.ElementTransformUtils.MoveElement(doc, id, XYZ(0, 0, dz))`. Connected fittings usually follow and the neighbours stretch, like in the UI; verify in the click test, especially at equipment (C3).
 

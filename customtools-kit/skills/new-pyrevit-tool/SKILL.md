@@ -11,7 +11,7 @@ description: Scaffold a new pyRevit pushbutton in CustomTools (bundle folder, sc
    - the button name;
    - whether it changes the model. If it does, it gets a Shift+Click dry run.
    - whether it needs selection/picking.
-2. **Check the API first.** For every API member you aren't sure about in Revit 2025, follow the `revit-api-check` skill.
+2. **Check the API first.** For every API member you aren't sure about in Revit 2025, follow the `revit-api-reference` skill.
 3. **Create the files**, mirroring `Extension/CustomTools.extension/CustomTools.tab/Align.panel/Batch Align.pushbutton/`:
    - `Extension/CustomTools.extension/CustomTools.tab/<Panel>.panel/<Name>.pushbutton/bundle.yaml`:
      - `title:` (use `|-` with a line break for two-line titles);

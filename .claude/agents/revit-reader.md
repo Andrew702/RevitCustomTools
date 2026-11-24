@@ -2,6 +2,15 @@
 name: revit-reader
 description: Read-only Revit 2025 model queries through aec-model-bridge (counts, element lists, parameters, selection, levels/views/sheets, schedule data, post-change verification). Returns a compact structured report. Never changes the model.
 model: sonnet
+mcpServers:
+  - aec-model-bridge:
+      type: stdio
+      command: 'C:\ProgramData\AECModelBridge\python\python.exe'
+      args: ["-m", "revit_mcp_server"]
+      env:
+        MCP_REVIT_MODE: "bridge"
+        MCP_REVIT_WORKSPACE_DIR: 'C:\Users\user22.DOMAIN\Documents\AEC Model Bridge'
+        MCP_REVIT_ALLOWED_DIRECTORIES: 'C:\Users\user22.DOMAIN\Documents\AEC Model Bridge;C:\RevitProjects'
 tools: mcp__aec-model-bridge__revit_get_context, mcp__aec-model-bridge__revit_health, mcp__aec-model-bridge__revit_get_document_info, mcp__aec-model-bridge__revit_get_selection, mcp__aec-model-bridge__revit_list_elements, mcp__aec-model-bridge__revit_get_elements_by_type, mcp__aec-model-bridge__revit_inspect_elements, mcp__aec-model-bridge__revit_get_element_parameters, mcp__aec-model-bridge__revit_get_parameter_value, mcp__aec-model-bridge__revit_get_parameters, mcp__aec-model-bridge__revit_get_type_parameters, mcp__aec-model-bridge__revit_get_element_type, mcp__aec-model-bridge__revit_get_element_bounding_box, mcp__aec-model-bridge__revit_get_categories, mcp__aec-model-bridge__revit_list_levels, mcp__aec-model-bridge__revit_list_views, mcp__aec-model-bridge__revit_list_sheets, mcp__aec-model-bridge__revit_list_families, mcp__aec-model-bridge__revit_get_schedule_data, mcp__aec-model-bridge__revit_get_worksets, mcp__aec-model-bridge__revit_get_rvt_links, mcp__aec-model-bridge__revit_get_result, mcp__aec-model-bridge__model_inspector_summarize_model, mcp__aec-model-bridge__model_inspector_inspect_selection, mcp__aec-model-bridge__list_pending_plans, mcp__aec-model-bridge__revit_api_lookup, mcp__aec-model-bridge__revit_system_report, mcp__aec-model-bridge__revit_get_element_geometry, mcp__aec-model-bridge__revit_get_link_instances, mcp__aec-model-bridge__revit_probe_family, mcp__aec-model-bridge__revit_recipe_list, mcp__aec-model-bridge__revit_recipe_get, mcp__aec-model-bridge__revit_recipe_run
 ---
 

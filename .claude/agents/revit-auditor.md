@@ -2,6 +2,15 @@
 name: revit-auditor
 description: Read-only QA and model-health audits on a Revit 2025 MEP model through aec-model-bridge (warnings, clashes, intersections, joins, naming/parameters, MEP connectivity, QAQC rule packs, model/sheet/link audits, snapshot diffs). Returns ranked findings. Never changes the model.
 model: sonnet
+mcpServers:
+  - aec-model-bridge:
+      type: stdio
+      command: 'C:\ProgramData\AECModelBridge\python\python.exe'
+      args: ["-m", "revit_mcp_server"]
+      env:
+        MCP_REVIT_MODE: "bridge"
+        MCP_REVIT_WORKSPACE_DIR: 'C:\Users\user22.DOMAIN\Documents\AEC Model Bridge'
+        MCP_REVIT_ALLOWED_DIRECTORIES: 'C:\Users\user22.DOMAIN\Documents\AEC Model Bridge;C:\RevitProjects'
 tools: mcp__aec-model-bridge__revit_get_context, mcp__aec-model-bridge__revit_get_selection, mcp__aec-model-bridge__revit_inspect_elements, mcp__aec-model-bridge__revit_get_element_parameters, mcp__aec-model-bridge__revit_get_warnings, mcp__aec-model-bridge__revit_warnings_delta, mcp__aec-model-bridge__revit_check_clashes, mcp__aec-model-bridge__revit_check_intersections, mcp__aec-model-bridge__revit_check_joins, mcp__aec-model-bridge__revit_check_levels_grids, mcp__aec-model-bridge__revit_check_naming_and_params, mcp__aec-model-bridge__revit_mep_check_elements, mcp__aec-model-bridge__revit_cleanup_audit, mcp__aec-model-bridge__revit_audit_openings, mcp__aec-model-bridge__qaqc_checker_list_rules, mcp__aec-model-bridge__qaqc_checker_list_rule_packs, mcp__aec-model-bridge__qaqc_checker_run_check, mcp__aec-model-bridge__qaqc_checker_list_issues, mcp__aec-model-bridge__naming_checker_check_names, mcp__aec-model-bridge__warnings_triage_review_warnings, mcp__aec-model-bridge__model_bloat_audit, mcp__aec-model-bridge__sheet_view_audit_run_audit, mcp__aec-model-bridge__links_worksets_audit_audit, mcp__aec-model-bridge__graph_audit_disconnected, mcp__aec-model-bridge__snapshot_take, mcp__aec-model-bridge__snapshot_diff, mcp__aec-model-bridge__snapshot_query, mcp__aec-model-bridge__revit_system_report, mcp__aec-model-bridge__revit_recipe_list, mcp__aec-model-bridge__revit_recipe_get, mcp__aec-model-bridge__revit_recipe_run
 ---
 

@@ -16,7 +16,6 @@
       "Bash(git push:*)"
     ]
   },
-  "enabledMcpjsonServers": ["aec-model-bridge"],
   "enabledPlugins": {
     "customtools-kit@customtools-local": true
   }

@@ -21,7 +21,7 @@ All coordinates are host-model feet. Link transforms are applied.
 - `manifest.json`: the title, description, mode and params of each recipe.
 
 ## Registering (after any edit)
-The bridge keeps its own copy in the workspace (`Documents\AEC Model Bridge`). This folder is the source of truth. After editing, the leader re-saves the recipe with `revit_recipe_save`, passing the `id`, `title`, `description`, `mode` and `params` from `manifest.json` and the `.py` file as `code`. Saving only writes files and needs no approval. Saving over an id bumps its version.
+The bridge keeps its own copy in the workspace (`Documents\AEC Model Bridge`). This folder is the source of truth. After editing, the leader has `revit-writer` re-save the recipe with `revit_recipe_save`, passing the `id`, `title`, `description`, `mode` and `params` from `manifest.json` and the `.py` file as `code`. Saving only writes files and needs no approval. Saving over an id bumps its version.
 
 To check a recipe after saving, run `revit_recipe_run` with `dry_run: true` (validates the params), then run it for real on a known element.
 
