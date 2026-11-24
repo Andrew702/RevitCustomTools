@@ -12,7 +12,8 @@ One sentence: what the tool changes or reports, for whom, in which situation.
 1. <how they start it: pre-select / pick / whole view / dialog>
 2. <what they pick or enter, in which view types>
 3. <what they see at the end>
-Shift+Click: dry run, prints the plan, changes nothing.
+Shift+Click: dry run, changes nothing: <plan-only (prints the plan) | model-and-roll-back (shows what Revit accepts)>.
+Run log: logs/<tool-slug>/ with summary lines <result, failures with ids, ...>.
 
 ### Scope
 - In:  <categories / classes, e.g. Ducts (MEPCurve, round + rect), Duct Fittings>

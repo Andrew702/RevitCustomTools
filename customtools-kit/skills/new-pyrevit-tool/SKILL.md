@@ -22,9 +22,11 @@ description: Scaffold a new pyRevit pushbutton in CustomTools (bundle folder, sc
      - sets `doc = revit.doc`, `uidoc = revit.uidoc` and `output = script.get_output()` inside the function, never at import time;
      - reads `dry_run = bool(EXEC_PARAMS.config_mode)`;
      - gets the selection or picks with an `ISelectionFilter`, catching `OperationCanceledException`;
+     - opens a run log once the inputs are chosen (`log = ct_log.RunLog(u"<Name>", u"<Name> V1.0")` from `EXT/lib/ct_log.py`), sets `log.summary(u"result", ...)` before each exit that matters, and in `finally` calls `log.close()` and `ct_log.print_link(output, log)`; `log.exc(where)` in the except (see the `tool-logs` skill);
      - wraps model changes in a `DB.TransactionGroup` / `DB.Transaction`;
      - prints a report with `output.linkify`.
+     Keep planning (pure, plain numbers, `log=None` default) apart from the model changes, so the plan can be tested without Revit. For MEP tools, design it with the `mep-pyrevit-tools` skill first.
    - Icons: copy `icon.png` / `icon.dark.png` from the closest existing button as placeholders, and tell the user to replace them.
-4. **Palette:** add `("<Label>", "<Panel>", "<Name>")` to `TOOLS` in `Extension/CustomTools.extension/lib/customtools_palette.py`, under a fitting section. For a new panel that should be hidden, also add it to `HIDE_RIBBON_PANELS` and `SECTION_ICONS`. Remind the user that palette changes need a Revit restart.
-5. **Test:** ask the user to save, click pyRevit Reload, then click-test the new button.
+4. **Palette:** add `("<Label>", "<Panel>", "<Name>")` to `TOOLS` in `Extension/CustomTools.extension/lib/customtools_palette.py`, under a fitting section; a new panel also gets a `SECTION_ICONS` entry. Keep `HIDE_RIBBON_PANELS` empty (AGENTS.md): Revit refuses `PostCommand` for buttons in hidden panels, so the tile would silently do nothing. Remind the user that palette changes need a Revit restart.
+5. **Test:** ask the user to save, click pyRevit Reload, then click-test the new button (normal click and, if it changes the model, Shift+Click). Read the run log it wrote (`tool-logs` skill) rather than asking for a paste.
 6. **Summarise:** list the files created and the remaining manual steps.

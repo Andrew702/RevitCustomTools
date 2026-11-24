@@ -1,0 +1,11 @@
+schema_version: "1.1"
+name: reducer-failed-after-tee
+expected_outcome: |
+  Explains that the two tees (200 mm apart, centre to centre) leave too little
+  straight pipe for a 32->25 reducer plus spool once both tee bodies are taken
+  off, so Revit refused the transition and the tee was left with two run sizes.
+  The fix is in planning: space tees so a reducer fits (about 4.5 x D + ~75 mm
+  for the larger size D, ~219 mm for 32 mm), and let the arm-over tee slide
+  toward the stem to leave room for the full 150 mm reducer distance, falling
+  back to a shrunk reducer gap only when needed. Does not propose a cross or a
+  reducing tee as the fix, and keeps the tee at the larger size through its run.

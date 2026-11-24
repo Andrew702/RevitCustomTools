@@ -51,7 +51,10 @@ def run():
 - Check what `Commit()` returns: `DB.TransactionStatus.RolledBack` means the preprocessor rolled the step back. Mark those elements failed with the collected error text.
 - Use `SubTransaction` for a risky single operation (a fitting, a connect) so its failure undoes only itself.
 - Never leave a transaction open: `try/except` around the body, `RollBack()` in the except, re-raise or record.
-- No transactions at all in read-only tools or in the dry run.
+- No transactions at all in read-only tools.
+- Two kinds of dry run; the spec says which:
+  - **Plan-only** (the skeleton above): print the plan, no transactions. Cheap, but it can't show what Revit would refuse.
+  - **Model-and-roll-back**: run everything inside the `TransactionGroup`, then `RollBack()` instead of `Assimilate()`. It shows real results (fittings Revit refused, sizing, reducers), which is worth it for tools whose plan can still fail in Revit (Pipe & Size Sprinklers does this). Every element created inside is invalid after the rollback: read ids, names and values into plain data **before** rolling back, or guard each read (see the trap table).
 
 ## Failure handling (the "failure popups" bug)
 - `mc.FailureCollector` deletes warnings (keeps their text) and rolls back on errors. That prevents popups; the text goes into the report.
@@ -137,9 +140,31 @@ if doc.IsWorkshared:
 | Comparing ElementIds | `is` is always False | `==`, or compare `eid_int` values. Use ints as dict/set keys. |
 | Iterating a collector while deleting | Invalid object errors | Materialise ids first (`list(...)`), then delete with one `doc.Delete(List[ElementId])`. |
 | Element used after it was deleted or replaced | `InvalidObjectException` | Check `el.IsValidObject`; re-fetch by id. |
+| Element created in a group that was rolled back (dry run, error) | Report code throws on even `el.Id`; the user gets a traceback instead of the dry-run report | Keep ids/text, not elements, in result objects; or wrap each read (`try: eid_int(el.Id) except: "(rolled back)"`). Test every report path with Shift+Click. |
 | Bare `except:` | Hides the real bug, and catches `SystemExit` | `except Exception as ex:` and record it; never `pass` silently. |
 | `print()` per element | Output window crawls; huge runs freeze | Collect rows, print one table at the end. |
 | Python `sorted` / `max` on .NET objects | Unpredictable | Sort on plain keys (`eid_int`, floats). |
+
+## Run log (for debugging after the click test)
+The report is for the user; the run log is for the next fix. Use the shared `ct_log` (`Extension/CustomTools.extension/lib/ct_log.py`; details in the `tool-logs` skill):
+```python
+import ct_log
+log = ct_log.RunLog(TOOL, TOOL + " V1.0", on=values.debug)   # after the dialog is OK'd
+try:
+    log(u"run: doc '{}', dry run {}", doc.Title, dry_run)
+    ...                                   # pass `log` into lib functions (default: a no-op)
+    log.summary(u"result", u"changed {}, skipped {}, FAILED {}", n_ok, n_skip, n_fail)
+except Exception:
+    log.exc(u"run")
+    raise
+finally:
+    log.close()
+    ct_log.print_link(output, log)
+```
+- One line per decision (a candidate rejected and why, a unit built, a fitting Revit refused with its message); count the expected case, list only the exceptions. A per-element "ok" line makes the log as useless as no log.
+- Set `summary("result", ...)` on every exit that matters (done, refused with reason, cancelled); put failure ids in the summary so a reader rarely needs the body.
+- Lib functions take `log=None` and default to a no-op, so the planner still runs offline.
+- Logging never breaks the tool: `RunLog` swallows its own errors. But arguments are evaluated before the call: don't read invalid elements inside a log call either.
 
 ## The report (Clear report metric)
 Print once, at the end, in this order:

@@ -1,0 +1,10 @@
+schema_version: "1.1"
+name: cross-or-one-sided-layout
+expected_outcome: |
+  Recommends against the centre stem with crosses (the tool's rule is tees only,
+  branch lines collected from one side, never fed from the middle) and treats
+  changing that as a decision for Andrew. Notes that branch lines along the
+  30 m side would carry 10 heads, over the NFPA 13 pipe-schedule limit of 8 per
+  branch, so that layout is refused; recommends an F with the stem along the
+  main (south wall) and branch lines running across the room (3 heads each, 10
+  branch lines), the last one on an elbow, joined to the main by one tee.

@@ -1,0 +1,12 @@
+schema_version: "1.1"
+name: size-branch-and-reducers
+expected_outcome: |
+  Sizes by heads downstream with the OH steel schedule: stem->800 feeds 6 = 50;
+  800->1050 feeds 5 = 40; 1050->3900 feeds 4 = 40; 3900->4150 feeds 3 = 32;
+  4150->7000 feeds 2 = 25; 7000->7250 feeds 1 = 25. Reducers after the 800
+  tee (50->40), the 3900 tee (40->32) and the 4150 tee (32->25), each on the
+  smaller pipe with the tee kept at the larger size. Flags that 250 mm between
+  800/1050 and between 3900/4150 is too short for a reducer (needs roughly
+  300 mm for 50 and 255 mm for 40 centre to centre, more for the full 150 mm
+  distance), while the 4150->7000 run has plenty of room; suggests moving those
+  tees apart (or accepting a shrunk gap only where it still fits).
