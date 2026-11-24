@@ -294,6 +294,21 @@
           "description": "Stop after this many rooms."
         }
       ]
+    },
+    {
+      "id": "family_connectors",
+      "title": "Connectors and parameters of the open family document",
+      "description": "Runs in the active FAMILY document (family editor). One row per ConnectorElement parameter (value and the family parameter it is associated to: flow, flow configuration, direction, system classification, size) and one row per family parameter whose name contains param_filter (type/instance, shared, spec, formula, current-type value, what it drives).",
+      "mode": "read",
+      "params": [
+        {
+          "name": "param_filter",
+          "type": "string",
+          "default": "flow",
+          "max_length": 100,
+          "description": "Substring of family parameter names to list (case-insensitive); empty lists all."
+        }
+      ]
     }
   ]
 }
