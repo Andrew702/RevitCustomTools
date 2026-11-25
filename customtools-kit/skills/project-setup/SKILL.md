@@ -1,6 +1,6 @@
 ---
 name: project-setup
-description: Machine/clone setup for CustomTools (Revit 2025, pyRevit, plugin registration, edit hook, VS Code stubs, API-reference rebuild) and how the customtools-kit plugin is wired for Claude Code and Antigravity. Use when setting up, when one of those isn't working, or before changing skills, agents or hooks.
+description: Machine/clone setup for CustomTools (Revit 2025, pyRevit, plugin registration, edit hook, VS Code stubs, API-reference rebuild) and how the customtools-kit plugin is wired for Claude Code. Use when setting up, when one of those isn't working, or before changing skills, agents or hooks.
 ---
 
 # CustomTools setup
@@ -19,7 +19,6 @@ None of this lives in the repo. The extension needs no third-party Python packag
    claude plugin marketplace add "<absolute repo path>" --scope local
    claude plugin install customtools-kit@customtools-local --scope local
    ```
-   **Antigravity:** loads `customtools-kit` through `.agents/plugins.json`. Nothing to run.
 
 ## Live model bridge (optional)
 See the `revit-bridge` skill, section "Install".
@@ -31,13 +30,12 @@ See the `revit-bridge` skill, section "Install".
 ## Editor (optional)
 8. VS Code + Python extension (Pylance) reads `extraPaths` from `.vscode/settings.json`. Revit API completions expect stubs at `E:/Revit_Extensions/_stubs`; edit that path if yours differ.
 
-## How the agent kit is wired (Claude Code + Antigravity)
-`AGENTS.md` is the shared project instructions: Antigravity reads it directly, `CLAUDE.md` imports it.
-Skills, agents and hooks live in **one plugin folder, `customtools-kit/`**, loaded in place by both harnesses:
-- `skills/`, `agents/`: shared. Edit them here only.
-- `.claude-plugin/plugin.json`, `hooks/hooks.json`: Claude Code stubs.
-- `.antigravity-plugin/plugin.json`, `hooks.json`: Antigravity stubs.
-- The hook stubs only point at `tools/hooks/check_py.py`. Change logic in that script, not the stubs.
-- Loaders: `.claude-plugin/marketplace.json` + `.claude/settings.json` plus the one-time local registration (step 5) for Claude; `.agents/plugins.json` for Antigravity.
+## How the agent kit is wired
+`AGENTS.md` holds the project instructions; `CLAUDE.md` imports it.
+Skills, agents and hooks live in **one plugin folder, `customtools-kit/`**, loaded in place:
+- `skills/`, `agents/`: edit them here only.
+- `.claude-plugin/plugin.json`: plugin manifest. `hooks/hooks.json`: the edit hook.
+- The hook stub only points at `tools/hooks/check_py.py`. Change logic in that script, not the stub.
+- Loaders: `.claude-plugin/marketplace.json` + `.claude/settings.json` plus the one-time local registration (step 5).
 - Exception: the Revit bridge subagents (`revit-reader`, `revit-auditor`, `revit-writer`) live in `.claude/agents/`. They are Claude-only (`model: sonnet`, inline `mcpServers`, MCP tool names); plugin agents can't carry `mcpServers`.
 - `ship-tool` has `disable-model-invocation: true`: only `/customtools-kit:ship-tool` starts it.

@@ -21,7 +21,6 @@ pyRevit extension for **Revit 2025** by Andrew Hany: MEP alignment, selection, m
 - `EXT/lib/`: extension-wide modules (palette: `customtools_palette.py` + `.xaml`).
 - `EXT/startup.py`: starts the palette. Don't edit unless asked.
 - `bridge_recipes/`: read-only aec-model-bridge recipes (see `revit-bridge` skill).
-- `oldmcp server/`: retired pyRevit Routes bridge, reference only. Nothing loads it.
 
 ## Palette registration
 - New palette button: add `(label, panel, button)` to `TOOLS` in `EXT/lib/customtools_palette.py`; folder names without `.panel` / `.pushbutton`.

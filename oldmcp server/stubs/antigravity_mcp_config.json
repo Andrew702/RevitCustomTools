@@ -1,9 +1,0 @@
-{
-  "mcpServers": {
-    "revit": {
-      "command": "python",
-      "args": ["${PLUGIN_ROOT}/../tools/revit_mcp/server.py"],
-      "env": { "REVIT_ROUTES_URL": "http://127.0.0.1:48884" }
-    }
-  }
-}

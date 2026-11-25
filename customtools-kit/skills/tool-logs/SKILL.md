@@ -15,9 +15,8 @@ Each run of a logging tool writes one compact UTF-8 text file:
 |---|---|
 | Pipe & Size Sprinklers | `logs/pipe-size-sprinklers/` (dialog checkbox "Write a debug log file", on by default) |
 | Distribute Sprinklers | `logs/distribute-sprinklers/` |
-| Fire Pipe Sizer | `logs/fire-pipe-sizer/` |
 
-The pyRevit report ends with a "Debug log: <file>" link (Fire Pipe Sizer only has its TaskDialog, so find its log in the folder).
+The pyRevit report ends with a "Debug log: <file>" link.
 
 ## Reading a run
 1. Newest log: `ls -t logs/<tool-slug> | head -3`, or Glob `logs/<tool-slug>/*.log` and take the latest name (names sort by time). If Andrew talks about "the last run" with no tool named, check `ls -t logs/*/ | head`.

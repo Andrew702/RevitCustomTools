@@ -2,6 +2,6 @@
   "name": "customtools-kit",
   "displayName": "CustomTools Kit",
   "version": "1.0.0",
-  "description": "Skills, reviewer agent and edit hook for the CustomTools pyRevit extension. Shared with Antigravity.",
+  "description": "Skills, reviewer agent and edit hook for the CustomTools pyRevit extension.",
   "author": { "name": "Andrew Hany" }
 }
